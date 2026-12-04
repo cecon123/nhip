@@ -1130,10 +1130,28 @@ fn portable_data_dir(exe: &Path) -> Option<PathBuf> {
     parent.join("nhip.portable").is_file().then(|| parent.join("data"))
 }
 
+fn portable_cache_dir(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    parent.join("nhip.portable").is_file().then(|| parent.join("cache"))
+}
+
+fn installed_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| installed_data_dir())
+        .join("Nhip")
+}
+
 pub fn data_dir() -> &'static Path {
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
     DIRECTORY.get_or_init(|| {
         std::env::current_exe().ok().and_then(|exe| portable_data_dir(&exe)).unwrap_or_else(installed_data_dir)
+    })
+}
+
+pub fn cache_dir() -> &'static Path {
+    static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+    DIRECTORY.get_or_init(|| {
+        std::env::current_exe().ok().and_then(|exe| portable_cache_dir(&exe)).unwrap_or_else(installed_cache_dir)
     })
 }
 
@@ -1189,7 +1207,7 @@ pub fn load_user() -> io::Result<UserData> {
     load_user_at(&user_file(), &installed_data_dir().join("user.json"))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }

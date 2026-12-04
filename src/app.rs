@@ -308,6 +308,7 @@ pub struct App {
     pub ytm: crate::ui::ytm::Browser,
     lyrics_imported: bool,
     lyrics_response: Option<(TrackId, Receiver<Option<Lyrics>>)>,
+    lyrics_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     session_played_yt: HashSet<String>,
     last_yt_seed: Option<String>,
     last_prefetched_next: Option<TrackId>,
@@ -456,6 +457,7 @@ impl App {
             ytm: Default::default(),
             lyrics_imported: false,
             lyrics_response: None,
+            lyrics_cancel: None,
             session_played_yt: HashSet::new(),
             last_yt_seed: None,
             last_prefetched_next: None,
@@ -2593,6 +2595,7 @@ impl App {
                     self.lyrics_imported = true;
                     self.lyrics_session_override = false;
                     self.lyrics = Some(lyrics);
+                    self.cancel_inflight_lyrics();
                     self.lyrics_response = None;
                 }
             }
@@ -2603,6 +2606,7 @@ impl App {
                     self.lyrics_imported = false;
                     self.lyrics_session_override = true;
                     self.lyrics = Some(lyrics);
+                    self.cancel_inflight_lyrics();
                     self.lyrics_response = None;
                 }
             }
@@ -2645,6 +2649,7 @@ impl App {
             self.lyrics = None;
             self.lyrics_imported = false;
             self.lyrics_session_override = false;
+            self.cancel_inflight_lyrics();
             self.lyrics_response = None;
         }
         self.toast(self.t("Đã đặt lại lời bài hát", "Lyrics reset").into());
@@ -2667,6 +2672,12 @@ impl App {
         self.toast(self.t("Đã gỡ lời đã nhập", "Imported lyrics removed").into());
     }
 
+    fn cancel_inflight_lyrics(&mut self) {
+        if let Some(flag) = self.lyrics_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn lyrics_imported(&self) -> bool {
         (self.lyrics_imported || self.lyrics_session_override) && self.player.current == self.lyrics_for
     }
@@ -2679,6 +2690,7 @@ impl App {
             self.lyrics = None;
             self.lyrics_imported = false;
             self.lyrics_session_override = false;
+            self.cancel_inflight_lyrics();
             self.lyrics_response = None;
             if let Some(xml) = self.session_lyrics_overrides.get(&id) {
                 self.lyrics = crate::ttml::parse(xml).ok();
@@ -2692,18 +2704,26 @@ impl App {
                     let (tx, rx) = mpsc::channel();
                     let wake = self.context.clone();
                     let spicy_cfg = crate::spicy::SpicyApiConfig::from_settings(&self.data.settings);
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let cancel_worker = std::sync::Arc::clone(&cancel);
                     let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
                         let tx_up = tx.clone();
                         let wake_up = wake.clone();
-                        let final_res = crate::ytm::online_lyrics_progressive(&track, &spicy_cfg, move |l| {
-                            let _ = tx_up.send(Some(l));
-                            wake_up.request_repaint();
-                        });
+                        let final_res = crate::ytm::online_lyrics_progressive_cancellable(
+                            &track,
+                            &spicy_cfg,
+                            cancel_worker,
+                            move |l| {
+                                let _ = tx_up.send(Some(l));
+                                wake_up.request_repaint();
+                            },
+                        );
                         if final_res.is_none() {
                             let _ = tx.send(None);
                             wake.request_repaint();
                         }
                     });
+                    self.lyrics_cancel = Some(cancel);
                     self.lyrics_response = Some((id, rx));
                 }
             }
@@ -3157,6 +3177,7 @@ pub(crate) mod tests {
             ytm: Default::default(),
             lyrics_imported: false,
             lyrics_response: None,
+            lyrics_cancel: None,
             session_played_yt: HashSet::new(),
             last_yt_seed: None,
             last_prefetched_next: None,

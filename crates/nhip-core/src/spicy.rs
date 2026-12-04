@@ -93,7 +93,7 @@ impl SpicyApiConfig {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             cache_ttl_secs: DEFAULT_CACHE_TTL_SECS,
-            cache_path: Some(crate::library::data_dir().join("spicy-lyrics-cache.json")),
+            cache_path: Some(crate::library::cache_dir().join("spicy-lyrics-cache.json")),
         }
     }
 
@@ -183,8 +183,20 @@ impl SpicyClientState {
             return;
         }
         *loaded = true;
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Migrate seamlessly from pre-PR-02 data_dir() cache location on first load.
+                let legacy = crate::library::data_dir().join("spicy-lyrics-cache.json");
+                if legacy == *path {
+                    return;
+                }
+                let Ok(raw) = std::fs::read_to_string(&legacy) else {
+                    return;
+                };
+                raw
+            }
+            Err(_) => return,
         };
         let Ok(mut map) = serde_json::from_str::<HashMap<String, CachedEntry>>(&raw) else {
             return;
@@ -237,11 +249,8 @@ impl SpicyClientState {
             None
         };
         if let (Some(path), Some(map)) = (path, snapshot) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string(&map) {
-                let _ = std::fs::write(path, json);
+            if let Ok(json) = serde_json::to_vec(&map) {
+                let _ = crate::library::write_atomic(path, &json);
             }
         }
     }
@@ -354,15 +363,56 @@ pub fn fetch_for_track_with_state(
         let mut guard = lock
             .lock()
             .map_err(|_| SpicyError::Network("dedup lock poisoned".into()))?;
+        let deadline = Instant::now() + config.timeout.saturating_add(Duration::from_secs(5));
         while guard.is_none() {
-            guard = cvar
-                .wait(guard)
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(SpicyError::Network("dedup wait timed out".into()));
+            }
+            let (g, res) = cvar
+                .wait_timeout(guard, rem)
                 .map_err(|_| SpicyError::Network("dedup wait failed".into()))?;
+            guard = g;
+            if res.timed_out() && guard.is_none() {
+                return Err(SpicyError::Network("dedup wait timed out".into()));
+            }
         }
         return guard
             .clone()
             .unwrap_or(Err(SpicyError::Network("empty dedup result".into())));
     }
+
+    struct LeaderGuard<'a> {
+        state: &'a SpicyClientState,
+        key: String,
+        slot: InFlightWaiter,
+        completed: bool,
+    }
+
+    impl Drop for LeaderGuard<'_> {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+            if let Ok(mut map) = self.state.in_flight.lock() {
+                map.remove(&self.key);
+            }
+            let (lock, cvar) = &*self.slot;
+            if let Ok(mut guard) = lock.lock() {
+                if guard.is_none() {
+                    *guard = Some(Err(SpicyError::Network("leader aborted".into())));
+                }
+                cvar.notify_all();
+            }
+        }
+    }
+
+    let mut leader_guard = LeaderGuard {
+        state,
+        key: key.clone(),
+        slot: Arc::clone(&slot),
+        completed: false,
+    };
 
     let result = fetch_uncached(track, config, state);
     if let Ok(ref lyrics) = result {
@@ -383,6 +433,7 @@ pub fn fetch_for_track_with_state(
         *guard = Some(result.clone());
         cvar.notify_all();
     }
+    leader_guard.completed = true;
     result
 }
 
@@ -391,10 +442,7 @@ fn fetch_uncached(
     config: &SpicyApiConfig,
     state: &SpicyClientState,
 ) -> Result<Lyrics, SpicyError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(config.timeout)
-        .build()
-        .map_err(|e| SpicyError::Network(e.to_string()))?;
+    let client = crate::ytm::stream_http_agent();
 
     let base = config.base_url.trim_end_matches('/');
     let lookup_id = if let Some(sp) = track
@@ -406,11 +454,11 @@ fn fetch_uncached(
     } else if let Some(isrc) = track.isrc.as_deref().filter(|s| is_valid_isrc(s)) {
         isrc.to_string()
     } else {
-        resolve_track_id(&client, base, track, config, state)?
+        resolve_track_id(client, base, track, config, state)?
     };
 
     let url = format!("{base}/v1/lyrics/{}", enc(&lookup_id));
-    let json = send_json_with_retry(&client, &url, config, state)?;
+    let json = send_json_with_retry(client, &url, config, state)?;
     parse_spicy_lyrics_envelope(&json)
 }
 
@@ -514,6 +562,7 @@ fn send_json_with_retry(
     loop {
         let mut req = client
             .get(url)
+            .timeout(config.timeout)
             .header("User-Agent", "Nhip/0.1 (desktop music player)")
             .header("Accept", "application/json");
         if let Some(ref key) = config.api_key {
@@ -1241,5 +1290,38 @@ mod tests {
         assert!(state
             .get_cached("k", MAX_CACHE_TTL_SECS, 1000 + MAX_CACHE_TTL_SECS + 1)
             .is_none());
+    }
+
+    #[test]
+    fn inflight_waiter_times_out_cleanly_when_leader_never_completes() {
+        let state = Arc::new(SpicyClientState::new());
+        let mut track = sample_track();
+        track.spotify_id = Some("4cOdK2wGLETKBW3PvgPWqT".into());
+        let key = cache_key_for_track(&track);
+        let slot: InFlightWaiter = Arc::new((Mutex::new(None), Condvar::new()));
+        state.in_flight.lock().unwrap().insert(key.clone(), Arc::clone(&slot));
+
+        let state_bg = Arc::clone(&state);
+        let slot_bg = Arc::clone(&slot);
+        let key_bg = key.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            state_bg.in_flight.lock().unwrap().remove(&key_bg);
+            let (lock, cvar) = &*slot_bg;
+            *lock.lock().unwrap() = Some(Err(SpicyError::Network("leader aborted".into())));
+            cvar.notify_all();
+        });
+
+        let cfg = SpicyApiConfig {
+            enabled: true,
+            api_key: Some("sl_pk_demo".into()),
+            base_url: "http://127.0.0.1:9".into(),
+            timeout: Duration::from_millis(200),
+            cache_ttl_secs: 60,
+            cache_path: None,
+        };
+        let err = fetch_for_track_with_state(&track, &cfg, &state).unwrap_err();
+        assert!(matches!(err, SpicyError::Network(_)), "expected Network error, got {err:?}");
+        assert!(!state.in_flight.lock().unwrap().contains_key(&key));
     }
 }

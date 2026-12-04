@@ -1849,7 +1849,7 @@ fn paint_entry_cover(app: &mut App, ui: &Ui, rect: Rect, entry: &Entry, radius: 
                 if let RecentItem::Artist(name) = &item.kind {
                     let wake = ui.ctx().clone();
                     let fetched = crate::ytm::artist_profile_cached(name, move || wake.request_repaint())
-                        .and_then(|p| p.image);
+                        .and_then(|p| p.image.clone());
                     if let Some(ref url) = fetched {
                         if app.data.record_artist_avatar(name, url) {
                             app.dirty = true;

@@ -441,22 +441,23 @@ fn upgrade_art_url(url: &str) -> String {
 
 fn download(url: &str) -> Option<ColorImage> {
     use std::io::Read;
-    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(6))
-            .tcp_nodelay(true)
-            .build()
-            .expect("art HTTP client")
-    });
+    let client = crate::ytm::stream_http_agent();
+    let timeout = std::time::Duration::from_secs(6);
     let hi_url = upgrade_art_url(url);
     let resp = client
         .get(&hi_url)
+        .timeout(timeout)
         .send()
         .ok()
         .filter(|r| r.status().is_success())
-        .or_else(|| client.get(url).send().ok().filter(|r| r.status().is_success()))?;
+        .or_else(|| {
+            client
+                .get(url)
+                .timeout(timeout)
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success())
+        })?;
     let mut bytes = Vec::new();
     resp.take(5_000_000).read_to_end(&mut bytes).ok()?;
     let decoded = strip_letterbox_bars(image::load_from_memory(&bytes).ok()?);

@@ -3,26 +3,20 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
 
 const BASE: &str = "https://lrclib.net/api";
+const LRCLIB_TIMEOUT: Duration = Duration::from_millis(3_000);
 
-/// Shared keep-alive HTTP client for LRCLIB and LyricsPlus so every track reuses TLS sessions
-/// instead of burning 200-600ms per query on fresh TCP/TLS handshakes.
+/// Reuses the workspace's single shared keep-alive HTTP client so LRCLIB, LyricsPlus, Spicy,
+/// and YouTube Music share one TLS session cache and background runtime thread.
 fn http_client() -> &'static reqwest::blocking::Client {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_millis(3_000))
-            .tcp_nodelay(true)
-            .build()
-            .expect("lyrics HTTP client")
-    })
+    crate::ytm::stream_http_agent()
 }
 
 enum FetchOutcome {
@@ -34,6 +28,7 @@ enum FetchOutcome {
 fn get_with_status(agent: &reqwest::blocking::Client, url: &str) -> FetchOutcome {
     let resp = match agent
         .get(url)
+        .timeout(LRCLIB_TIMEOUT)
         .header("User-Agent", "Nhip/0.1 (desktop music player)")
         .send()
     {
@@ -145,7 +140,17 @@ fn matches_relaxed_recording(v: &Value, clean_title: &str, primary_artist: &str,
 
 /// Search fallback keeps the timing tied to the recording selected in the player.
 pub fn fetch(title: &str, artist: &str, album: &str, duration_ms: u64) -> Option<String> {
-    if duration_ms == 0 {
+    fetch_cancellable(title, artist, album, duration_ms, &Arc::new(AtomicBool::new(false)))
+}
+
+pub fn fetch_cancellable(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Option<String> {
+    if duration_ms == 0 || cancel.load(Ordering::Relaxed) {
         return None;
     }
     let agent = http_client();
@@ -179,20 +184,33 @@ pub fn fetch(title: &str, artist: &str, album: &str, duration_ms: u64) -> Option
     let deadline = Instant::now() + Duration::from_millis(3_200);
     let mut found_exact: Option<Value> = None;
     let mut result_search: Option<Value> = None;
-    for _ in 0..2 {
+    let mut received = 0usize;
+    while received < 2 {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
-        let Ok((is_exact, val)) = rx.recv_timeout(rem) else { break };
-        if is_exact {
-            found_exact = val.filter(|v| matches_recording(v, title, artist, album, secs));
-            if let Some(synced) = found_exact.as_ref().and_then(|v| text(v, "syncedLyrics")) {
-                return Some(synced.to_owned());
+        match rx.recv_timeout(rem.min(Duration::from_millis(40))) {
+            Ok((is_exact, val)) => {
+                received += 1;
+                if is_exact {
+                    found_exact = val.filter(|v| matches_recording(v, title, artist, album, secs));
+                    if let Some(synced) = found_exact.as_ref().and_then(|v| text(v, "syncedLyrics")) {
+                        return Some(synced.to_owned());
+                    }
+                } else {
+                    result_search = val;
+                }
             }
-        } else {
-            result_search = val;
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
     let fallback = found_exact.as_ref().and_then(pick).map(str::to_owned);
     let candidates: Vec<_> = result_search
@@ -212,7 +230,8 @@ pub fn fetch(title: &str, artist: &str, album: &str, duration_ms: u64) -> Option
         .into_iter()
         .next()
         .unwrap_or_else(|| artist.trim().to_owned());
-    let relaxed_query = if (clean_title != title.trim() || primary_artist != artist.trim())
+    let relaxed_query = if !cancel.load(Ordering::Relaxed)
+        && (clean_title != title.trim() || primary_artist != artist.trim())
         && result_search.as_ref().and_then(Value::as_array).is_none_or(|a| a.is_empty())
     {
         let url = format!(
@@ -505,6 +524,19 @@ pub fn parse_lyricsplus_json(v: &Value) -> Option<crate::lrc::Lyrics> {
 /// Races healthy mirrors in parallel (1 RTT) and backs off rate-limited/failing hosts for 60s so
 /// dead or 429 mirrors never stall lyrics loading for 8-12 seconds.
 pub fn fetch_word_synced(title: &str, artist: &str, album: &str, duration_ms: u64) -> Option<crate::lrc::Lyrics> {
+    fetch_word_synced_cancellable(title, artist, album, duration_ms, &Arc::new(AtomicBool::new(false)))
+}
+
+pub fn fetch_word_synced_cancellable(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Option<crate::lrc::Lyrics> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let clean_title = strip_title_suffix(title);
     let full_artist = artist.trim();
     let primary_artist = crate::library::split_artists(artist)
@@ -556,7 +588,12 @@ pub fn fetch_word_synced(title: &str, artist: &str, album: &str, duration_ms: u6
         let tx = tx.clone();
         let q1 = primary_q.clone();
         let q2 = fallback_q.clone();
+        let cancel_clone = Arc::clone(cancel);
         let _ = std::thread::Builder::new().name("lyricsplus-mirror".into()).spawn(move || {
+            if cancel_clone.load(Ordering::Relaxed) {
+                let _ = tx.send((base, None));
+                return;
+            }
             let agent = http_client();
             let try_query = |q: &str| -> Result<Option<(crate::lrc::Lyrics, bool)>, ()> {
                 match get_with_status(agent, &format!("{base}{q}")) {
@@ -583,11 +620,13 @@ pub fn fetch_word_synced(title: &str, artist: &str, album: &str, duration_ms: u6
                     return;
                 }
                 best = hit;
-                // Only send a stripped fallback query if the mirror replied quickly (< 1.5s) and stayed healthy.
-                if let Some(q2) = q2.filter(|_| started.elapsed() < Duration::from_millis(1_500)) {
-                    if let Ok(Some((l, has_words))) = try_query(&q2) {
-                        if has_words || best.is_none() {
-                            best = Some((l, has_words));
+                // Only send a stripped fallback query if not cancelled and mirror replied quickly (< 1.5s).
+                if !cancel_clone.load(Ordering::Relaxed) {
+                    if let Some(q2) = q2.filter(|_| started.elapsed() < Duration::from_millis(1_500)) {
+                        if let Ok(Some((l, has_words))) = try_query(&q2) {
+                            if has_words || best.is_none() {
+                                best = Some((l, has_words));
+                            }
                         }
                     }
                 }
@@ -599,19 +638,29 @@ pub fn fetch_word_synced(title: &str, artist: &str, album: &str, duration_ms: u6
 
     let deadline = started + Duration::from_millis(2_800);
     let mut best_line_only: Option<crate::lrc::Lyrics> = None;
-    for _ in 0..total {
+    let mut received = 0usize;
+    while received < total {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
-        let Ok((_, res)) = rx.recv_timeout(rem) else { break };
-        if let Some((lyrics, has_words)) = res {
-            if has_words {
-                return Some(lyrics);
+        match rx.recv_timeout(rem.min(Duration::from_millis(40))) {
+            Ok((_, res)) => {
+                received += 1;
+                if let Some((lyrics, has_words)) = res {
+                    if has_words {
+                        return Some(lyrics);
+                    }
+                    if best_line_only.is_none() {
+                        best_line_only = Some(lyrics);
+                    }
+                }
             }
-            if best_line_only.is_none() {
-                best_line_only = Some(lyrics);
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     best_line_only
