@@ -60,56 +60,75 @@ impl Biquad {
         }
     }
 
-    #[inline]
-    fn process(&mut self, ch: usize, x: f32) -> f32 {
-        let z = &mut self.z[ch];
-        let y = self.b0 * x + z[0];
-        z[0] = self.b1 * x - self.a1 * y + z[1];
-        z[1] = self.b2 * x - self.a2 * y;
-        y
+    /// Processes an entire interleaved stereo block in-place with coefficients and state in registers.
+    fn process_stereo_block(&mut self, stereo: &mut [f32]) {
+        let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
+        let (mut z0l, mut z1l) = (self.z[0][0], self.z[0][1]);
+        let (mut z0r, mut z1r) = (self.z[1][0], self.z[1][1]);
+        for frame in stereo.chunks_exact_mut(2) {
+            let xl = frame[0];
+            let yl = b0 * xl + z0l;
+            z0l = b1 * xl - a1 * yl + z1l;
+            z1l = b2 * xl - a2 * yl;
+            frame[0] = yl;
+
+            let xr = frame[1];
+            let yr = b0 * xr + z0r;
+            z0r = b1 * xr - a1 * yr + z1r;
+            z1r = b2 * xr - a2 * yr;
+            frame[1] = yr;
+        }
+        // Flush subnormal tails after silence so CPU never hits denormal slow paths.
+        let flush = |v: f32| if v.abs() < 1e-20 { 0.0 } else { v };
+        self.z = [[flush(z0l), flush(z1l)], [flush(z0r), flush(z1r)]];
     }
 }
 
 pub struct Equalizer {
-    bands: Vec<Biquad>,
-    active: bool,
+    bands: [Biquad; 6],
+    active_mask: u8,
 }
 
 impl Equalizer {
     pub fn new() -> Self {
-        Self { bands: Vec::new(), active: false }
+        Self {
+            bands: [Biquad::default(); 6],
+            active_mask: 0,
+        }
     }
 
     pub fn configure(&mut self, enabled: bool, gains: &[f32; 6], rate: f32) {
-        self.active = enabled && gains.iter().any(|g| g.abs() > 0.01);
-        if !self.active {
-            self.bands.clear();
+        if !enabled {
+            self.active_mask = 0;
+            for b in &mut self.bands {
+                b.z = [[0.0; 2]; 2];
+            }
             return;
         }
-        let old = std::mem::take(&mut self.bands);
-        self.bands = EQ_BANDS
-            .iter()
-            .zip(gains)
-            .enumerate()
-            .map(|(i, (band, &g))| {
-                let mut b = Biquad::design(band.kind, band.hz, g, rate);
-                if let Some(prev) = old.get(i) {
-                    b.z = prev.z;
-                }
-                b
-            })
-            .collect();
+        let mut mask = 0u8;
+        for (i, (band, &g)) in EQ_BANDS.iter().zip(gains).enumerate() {
+            if g.abs() > 0.01 {
+                mask |= 1 << i;
+                let prev_z = self.bands[i].z;
+                let mut next = Biquad::design(band.kind, band.hz, g, rate);
+                next.z = prev_z;
+                self.bands[i] = next;
+            } else {
+                self.bands[i].z = [[0.0; 2]; 2];
+            }
+        }
+        self.active_mask = mask;
     }
 
     pub fn process(&mut self, stereo: &mut [f32]) {
-        if !self.active {
+        let mut mask = self.active_mask;
+        if mask == 0 {
             return;
         }
-        for frame in stereo.chunks_exact_mut(2) {
-            for band in &mut self.bands {
-                frame[0] = band.process(0, frame[0]);
-                frame[1] = band.process(1, frame[1]);
-            }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.bands[idx].process_stereo_block(stereo);
         }
     }
 }

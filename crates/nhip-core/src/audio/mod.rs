@@ -55,6 +55,8 @@ enum Cmd {
     Seek { id: TrackId, ms: u64 },
     Stop,
     Settings(AudioSettings),
+    DeckLoaded { epoch: u64, id: TrackId, result: Result<Deck, String> },
+    PreloadReady { gen: u64, id: TrackId, result: Result<Deck, String> },
     Quit,
 }
 
@@ -77,6 +79,8 @@ pub struct Shared {
     loaded: AtomicBool,
     flush_epoch: AtomicU32,
     flushed_epoch: AtomicU32,
+    #[cfg(test)]
+    worker_ticks: AtomicU64,
 }
 
 impl Shared {
@@ -89,6 +93,8 @@ impl Shared {
             loaded: AtomicBool::new(false),
             flush_epoch: AtomicU32::new(0),
             flushed_epoch: AtomicU32::new(0),
+            #[cfg(test)]
+            worker_ticks: AtomicU64::new(0),
         }
     }
 
@@ -113,6 +119,7 @@ impl Shared {
 
 #[derive(Clone)]
 pub(crate) enum CancelSignal {
+    #[cfg(test)]
     Flag(Arc<AtomicBool>),
     Epoch { current: Arc<AtomicU64>, expected: u64 },
     Prepare {
@@ -127,6 +134,7 @@ pub(crate) enum CancelSignal {
 impl CancelSignal {
     fn is_cancelled(&self) -> bool {
         match self {
+            #[cfg(test)]
             Self::Flag(flag) => flag.load(Ordering::Acquire),
             Self::Epoch { current, expected } => current.load(Ordering::Acquire) != *expected,
             Self::Prepare {
@@ -172,9 +180,10 @@ impl Engine {
         let load_epoch = Arc::new(AtomicU64::new(0));
         let s = shared.clone();
         let ep = load_epoch.clone();
+        let worker_tx = tx.clone();
         let worker = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || Worker::new(rx, etx, s, ep, settings, silent, on_event).run())
+            .spawn(move || Worker::new(worker_tx, rx, etx, s, ep, settings, silent, on_event).run())
             .expect("audio thread");
         Self { tx, events, shared, load_epoch, worker: Some(worker) }
     }
@@ -243,6 +252,9 @@ struct Deck {
     buf: VecDeque<f32>,
     /// Fractional read position between the first two buffered frames.
     frac: f64,
+    prev_l: f32,
+    prev_r: f32,
+    has_prev: bool,
     consumed: f64,
     base_ms: u64,
     ended: bool,
@@ -251,6 +263,7 @@ struct Deck {
 }
 
 impl Deck {
+    #[cfg(test)]
     fn open(spec: &LoadSpec) -> Result<Self, String> {
         Self::open_with_cancel(spec, CancelSignal::Flag(Arc::new(AtomicBool::new(false))))
     }
@@ -279,6 +292,9 @@ impl Deck {
             src,
             buf: VecDeque::new(),
             frac: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            has_prev: false,
             consumed: 0.0,
             base_ms: 0,
             ended: false,
@@ -305,6 +321,9 @@ impl Deck {
         let actual_ms = self.src.seek(ms)?;
         self.buf.clear();
         self.frac = 0.0;
+        self.prev_l = 0.0;
+        self.prev_r = 0.0;
+        self.has_prev = false;
         self.consumed = 0.0;
         self.base_ms = actual_ms;
         self.ended = false;
@@ -314,10 +333,64 @@ impl Deck {
 
     /// Writes stereo frames resampled to `dev_rate`; returns how many frames were produced.
     fn pull(&mut self, out: &mut [f32], dev_rate: f64) -> usize {
-        let step = self.src.rate() as f64 / dev_rate;
+        let src_rate = self.src.rate() as f64;
+        let gain = self.gain;
+
+        // 1:1 sample-rate fast path: zero interpolation math and tight sequential draining.
+        if (src_rate - dev_rate).abs() < 1e-6 && self.frac == 0.0 {
+            let want_frames = out.len() / 2;
+            let mut written = 0;
+            while written < want_frames {
+                while self.buf.len() < 4 && !self.ended {
+                    if !self.src.fill(&mut self.buf) {
+                        self.ended = true;
+                    }
+                }
+                let avail_frames = self.buf.len() / 2;
+                let keep_tail = if self.ended { 0 } else { 1 };
+                let take = avail_frames.saturating_sub(keep_tail).min(want_frames - written);
+                if take == 0 {
+                    if self.ended && self.buf.len() < 4 {
+                        break;
+                    }
+                    // Rare case where a single fill yielded 1 frame before EOF.
+                    if avail_frames == 0 {
+                        break;
+                    }
+                    let l = self.buf.pop_front().unwrap_or(0.0);
+                    let r = self.buf.pop_front().unwrap_or(0.0);
+                    self.prev_l = l;
+                    self.prev_r = r;
+                    self.has_prev = true;
+                    out[written * 2] = l * gain;
+                    out[written * 2 + 1] = r * gain;
+                    written += 1;
+                    self.consumed += 1.0;
+                    continue;
+                }
+                for i in 0..take {
+                    let l = self.buf.pop_front().unwrap_or(0.0);
+                    let r = self.buf.pop_front().unwrap_or(0.0);
+                    out[(written + i) * 2] = l * gain;
+                    out[(written + i) * 2 + 1] = r * gain;
+                    if i + 1 == take {
+                        self.prev_l = l;
+                        self.prev_r = r;
+                        self.has_prev = true;
+                    }
+                }
+                written += take;
+                self.consumed += take as f64;
+            }
+            return written;
+        }
+
+        // Resampling path (e.g. 44.1 kHz <-> 48 kHz): 4-point cubic Hermite (Catmull-Rom)
+        // eliminates high-frequency rolloff and aliasing of 2-point linear interpolation.
+        let step = src_rate / dev_rate;
         let mut written = 0;
         for frame in out.chunks_exact_mut(2) {
-            while self.buf.len() < 4 && !self.ended {
+            while self.buf.len() < 6 && !self.ended {
                 if !self.src.fill(&mut self.buf) {
                     self.ended = true;
                 }
@@ -326,13 +399,33 @@ impl Deck {
                 break;
             }
             let f = self.frac as f32;
-            frame[0] = (self.buf[0] + (self.buf[2] - self.buf[0]) * f) * self.gain;
-            frame[1] = (self.buf[1] + (self.buf[3] - self.buf[1]) * f) * self.gain;
+            let (l, r) = if self.buf.len() >= 6 {
+                let y0l = self.buf[0];
+                let y0r = self.buf[1];
+                let y1l = self.buf[2];
+                let y1r = self.buf[3];
+                let y2l = self.buf[4];
+                let y2r = self.buf[5];
+                let ym1l = if self.has_prev { self.prev_l } else { y0l };
+                let ym1r = if self.has_prev { self.prev_r } else { y0r };
+                (
+                    cubic_hermite(ym1l, y0l, y1l, y2l, f),
+                    cubic_hermite(ym1r, y0r, y1r, y2r, f),
+                )
+            } else {
+                (
+                    self.buf[0] + (self.buf[2] - self.buf[0]) * f,
+                    self.buf[1] + (self.buf[3] - self.buf[1]) * f,
+                )
+            };
+            frame[0] = l * gain;
+            frame[1] = r * gain;
             self.frac += step;
             self.consumed += step;
             while self.frac >= 1.0 && self.buf.len() >= 2 {
-                self.buf.pop_front();
-                self.buf.pop_front();
+                self.prev_l = self.buf.pop_front().unwrap_or(0.0);
+                self.prev_r = self.buf.pop_front().unwrap_or(0.0);
+                self.has_prev = true;
                 self.frac -= 1.0;
             }
             written += 1;
@@ -362,10 +455,11 @@ struct PendingLoad {
     id: TrackId,
     start_ms: u64,
     play: bool,
-    rx: Receiver<Result<Deck, String>>,
+    gain_override: Option<f32>,
 }
 
 struct Worker<F: Fn()> {
+    cmd_tx: Sender<Cmd>,
     rx: Receiver<Cmd>,
     pending_cmd: Option<Cmd>,
     tx: Sender<Event>,
@@ -389,7 +483,6 @@ struct Worker<F: Fn()> {
     next: Option<LoadSpec>,
     /// Pre-opened next deck for Gapless/Crossfade/manual Next so handovers never stall the mixer thread on HTTPS/IO.
     prepared_next: Option<(TrackId, Deck)>,
-    preload_rx: Option<(u64, TrackId, Receiver<Result<Deck, String>>)>,
     preload_gen: u64,
     mix_analyzer: Option<automix::Analyzer>,
     prepared_mix: Option<automix::PreparedMix>,
@@ -403,7 +496,9 @@ struct Worker<F: Fn()> {
 }
 
 impl<F: Fn()> Worker<F> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        cmd_tx: Sender<Cmd>,
         rx: Receiver<Cmd>,
         tx: Sender<Event>,
         shared: Arc<Shared>,
@@ -421,6 +516,7 @@ impl<F: Fn()> Worker<F> {
         eq.configure(settings.eq_enabled, &settings.eq_gains, output.rate as f32);
         let limiter = Limiter::new(output.rate as f32);
         Self {
+            cmd_tx,
             rx,
             pending_cmd: None,
             tx,
@@ -441,7 +537,6 @@ impl<F: Fn()> Worker<F> {
             outgoing: None,
             next: None,
             prepared_next: None,
-            preload_rx: None,
             preload_gen: 0,
             mix_analyzer: None,
             prepared_mix: None,
@@ -540,14 +635,31 @@ impl<F: Fn()> Worker<F> {
 
     /// Pulls the next command, coalescing bursts of `Cmd::Seek` on the same track and dropping
     /// already-superseded `Cmd::Load` commands so scrubbing/skipping never queues up HTTPS stalls.
+    /// Parks cleanly in `rx.recv()` (0 Hz wakeups) when paused/stopped and no flush/pending event
+    /// is awaiting delivery.
     fn next_command(&mut self) -> Result<Option<Cmd>, ()> {
         let mut cmd = if let Some(c) = self.pending_cmd.take() {
             Some(c)
         } else if !self.can_render() {
-            match self.rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Err(()),
+            let idle_parkable = (self.current.is_none() || self.shared.is_paused())
+                && self.pending.is_empty()
+                && !self.shared.waiting_for_flush();
+            if idle_parkable {
+                match self.rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return Err(()),
+                }
+            } else {
+                let wait = if self.shared.waiting_for_flush() {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(12)
+                };
+                match self.rx.recv_timeout(wait) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return Err(()),
+                }
             }
         } else {
             self.rx.try_recv().ok()
@@ -602,9 +714,9 @@ impl<F: Fn()> Worker<F> {
 
     fn run(mut self) {
         loop {
+            #[cfg(test)]
+            self.shared.worker_ticks.fetch_add(1, Ordering::Relaxed);
             self.deliver_pending();
-            self.poll_loading_deck();
-            self.poll_preloaded_next();
             self.check_output_health();
             let cmd = match self.next_command() {
                 Ok(c) => c,
@@ -655,15 +767,25 @@ impl<F: Fn()> Worker<F> {
         }
     }
 
-    fn poll_loading_deck(&mut self) {
-        let Some(pending) = self.loading.take() else { return };
+    fn handle_deck_loaded(&mut self, epoch: u64, id: TrackId, result: Result<Deck, String>) {
+        let Some(pending) = self.loading.as_ref().filter(|p| p.epoch == epoch && p.id == id) else {
+            return;
+        };
+        let pending = PendingLoad {
+            epoch: pending.epoch,
+            id: pending.id,
+            start_ms: pending.start_ms,
+            play: pending.play,
+            gain_override: pending.gain_override,
+        };
+        self.loading = None;
         if self.load_epoch.load(Ordering::Acquire) != pending.epoch {
             return;
         }
-        match pending.rx.try_recv() {
-            Ok(Ok(mut deck)) => {
-                if self.load_epoch.load(Ordering::Acquire) != pending.epoch {
-                    return;
+        match result {
+            Ok(mut deck) => {
+                if let Some(gain) = pending.gain_override {
+                    deck.gain = gain;
                 }
                 if pending.start_ms > 0 {
                     deck.seek(pending.start_ms);
@@ -676,44 +798,29 @@ impl<F: Fn()> Worker<F> {
                 self.prepare_mix();
                 (self.on_event)();
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 self.set_current(None);
                 self.shared.paused.store(true, Ordering::Relaxed);
                 if self.load_epoch.load(Ordering::Acquire) == pending.epoch {
                     self.emit(Event::Error(pending.id, e));
                 }
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.set_current(None);
-                self.shared.paused.store(true, Ordering::Relaxed);
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.loading = Some(pending);
-            }
         }
     }
 
-    fn poll_preloaded_next(&mut self) {
-        let Some((gen, id, rx)) = self.preload_rx.take() else { return };
+    fn handle_preload_ready(&mut self, gen: u64, id: TrackId, result: Result<Deck, String>) {
         if gen != self.preload_gen {
             return;
         }
-        match rx.try_recv() {
-            Ok(Ok(deck)) => {
-                if self.next.as_ref().is_some_and(|n| n.id == id) {
-                    self.prepared_next = Some((id, deck));
-                }
-            }
-            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {}
-            Err(mpsc::TryRecvError::Empty) => {
-                self.preload_rx = Some((gen, id, rx));
+        if let Ok(deck) = result {
+            if self.next.as_ref().is_some_and(|n| n.id == id) {
+                self.prepared_next = Some((id, deck));
             }
         }
     }
 
     fn start_preload_next(&mut self) {
         self.preload_gen = self.preload_gen.wrapping_add(1);
-        self.preload_rx = None;
         let Some(spec) = self.next.clone() else {
             self.prepared_next = None;
             return;
@@ -731,16 +838,15 @@ impl<F: Fn()> Worker<F> {
         let id = spec.id;
         let epoch = self.active_epoch;
         let load_epoch = self.load_epoch.clone();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.cmd_tx.clone();
         let _ = std::thread::Builder::new().name("audio-preload".into()).spawn(move || {
             let cancel = CancelSignal::Epoch { current: load_epoch, expected: epoch };
-            let _ = tx.send(Deck::open_with_cancel(&spec, cancel));
+            let result = Deck::open_with_cancel(&spec, cancel);
+            let _ = tx.send(Cmd::PreloadReady { gen, id, result });
         });
-        self.preload_rx = Some((gen, id, rx));
     }
 
     fn take_prepared_next(&mut self, id: TrackId, gain_db: f32) -> Option<Deck> {
-        self.poll_preloaded_next();
         if self.prepared_next.as_ref().is_some_and(|(pid, _)| *pid == id) {
             self.prepared_next.take().map(|(_, mut deck)| {
                 deck.gain = db_to_amp(gain_db);
@@ -802,11 +908,12 @@ impl<F: Fn()> Worker<F> {
                     self.shared.paused.store(!play, Ordering::Relaxed);
                     let id = spec.id;
                     let cancel = CancelSignal::Epoch { current: self.load_epoch.clone(), expected: epoch };
-                    let (tx, rx) = mpsc::channel();
+                    let tx = self.cmd_tx.clone();
                     let _ = std::thread::Builder::new().name("audio-open".into()).spawn(move || {
-                        let _ = tx.send(Deck::open_with_cancel(&spec, cancel));
+                        let result = Deck::open_with_cancel(&spec, cancel);
+                        let _ = tx.send(Cmd::DeckLoaded { epoch, id, result });
                     });
-                    self.loading = Some(PendingLoad { epoch, id, start_ms, play, rx });
+                    self.loading = Some(PendingLoad { epoch, id, start_ms, play, gain_override: None });
                 } else {
                     self.start_deck(&spec, start_ms, epoch);
                     self.prepare_mix();
@@ -874,16 +981,27 @@ impl<F: Fn()> Worker<F> {
                         gain_db: 0.0,
                         transition: Transition::Gapless,
                     };
+                    let was_playing = !self.shared.is_paused();
+                    let epoch = self.active_epoch;
                     let cancel = CancelSignal::Epoch {
                         current: self.load_epoch.clone(),
-                        expected: self.active_epoch,
+                        expected: epoch,
                     };
-                    if let Ok(mut fresh_deck) = Deck::open_with_cancel_mode(&reopen_spec, cancel, true) {
-                        fresh_deck.gain = prev_gain;
-                        let actual_ms = fresh_deck.seek(ms).unwrap_or(0);
-                        self.shared.position_ms.store(actual_ms, Ordering::Relaxed);
-                        self.set_current(Some(fresh_deck));
-                    }
+                    self.current = None;
+                    self.shared.loaded.store(true, Ordering::Relaxed);
+                    self.shared.position_ms.store(ms, Ordering::Relaxed);
+                    let tx = self.cmd_tx.clone();
+                    let _ = std::thread::Builder::new().name("audio-open".into()).spawn(move || {
+                        let result = Deck::open_with_cancel_mode(&reopen_spec, cancel, true);
+                        let _ = tx.send(Cmd::DeckLoaded { epoch, id: deck_id, result });
+                    });
+                    self.loading = Some(PendingLoad {
+                        epoch,
+                        id: deck_id,
+                        start_ms: ms,
+                        play: was_playing,
+                        gain_override: Some(prev_gain),
+                    });
                 }
                 if self.next.as_ref().is_some_and(|n| n.transition == Transition::AutoMix) {
                     self.prepare_mix();
@@ -901,6 +1019,12 @@ impl<F: Fn()> Worker<F> {
             Cmd::Settings(s) => {
                 self.settings = s;
                 self.reconfigure_eq();
+            }
+            Cmd::DeckLoaded { epoch, id, result } => {
+                self.handle_deck_loaded(epoch, id, result);
+            }
+            Cmd::PreloadReady { gen, id, result } => {
+                self.handle_preload_ready(gen, id, result);
             }
             Cmd::Quit => return false,
         }
@@ -1053,7 +1177,7 @@ impl<F: Fn()> Worker<F> {
             let got = out.deck.pull(&mut self.mix_b[..n * 2], rate);
             for i in 0..n {
                 let x = ((out.done_frames + i as u64) as f32 / out.total_frames as f32).min(1.0);
-                let (fade_in, fade_out) = ((x * std::f32::consts::FRAC_PI_2).sin(), (x * std::f32::consts::FRAC_PI_2).cos());
+                let (fade_in, fade_out) = (x * std::f32::consts::FRAC_PI_2).sin_cos();
                 self.mix_a[i * 2] *= fade_in;
                 self.mix_a[i * 2 + 1] *= fade_in;
                 if i < got {
@@ -1076,6 +1200,15 @@ impl<F: Fn()> Worker<F> {
         self.output.push(block);
         self.written_frames += n as u64;
     }
+}
+
+#[inline(always)]
+fn cubic_hermite(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let c0 = y0;
+    let c1 = 0.5 * (y1 - ym1);
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+    ((c3 * t + c2) * t + c1) * t + c0
 }
 
 pub fn db_to_amp(db: f32) -> f32 {
@@ -1182,11 +1315,11 @@ mod tests {
 
     #[test]
     fn seeking_the_visible_song_cancels_an_unaudible_handoff() {
-        let (_, commands) = mpsc::channel();
+        let (cmd_tx, commands) = mpsc::channel();
         let (events, _) = mpsc::channel();
         let shared = Arc::new(Shared::new());
         let settings = AudioSettings { crossfade_ms: 800, eq_enabled: false, eq_gains: [0.0; 6] };
-        let mut worker = Worker::new(commands, events, shared.clone(), Arc::new(AtomicU64::new(0)), settings, true, || {});
+        let mut worker = Worker::new(cmd_tx, commands, events, shared.clone(), Arc::new(AtomicU64::new(0)), settings, true, || {});
         worker.start_deck(&demo(1, 1, 5_000), 0, 0);
         worker.next = Some(demo(2, 2, 5_000));
         assert!(worker.advance_to_next(Some(800), 24_000, None));
@@ -1198,17 +1331,18 @@ mod tests {
 
     #[test]
     fn set_next_preloads_gapless_deck_and_reuses_it_on_manual_load() {
-        let (_, commands) = mpsc::channel();
+        let (cmd_tx, commands) = mpsc::channel();
         let (events, _) = mpsc::channel();
         let shared = Arc::new(Shared::new());
         let settings = AudioSettings { crossfade_ms: 0, eq_enabled: false, eq_gains: [0.0; 6] };
-        let mut worker = Worker::new(commands, events, shared, Arc::new(AtomicU64::new(0)), settings, true, || {});
+        let mut worker = Worker::new(cmd_tx, commands, events, shared, Arc::new(AtomicU64::new(0)), settings, true, || {});
         worker.start_deck(&demo(1, 1, 5_000), 0, 0);
         worker.handle(Cmd::SetNext(Some(demo(2, 2, 5_000))));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while worker.prepared_next.is_none() && std::time::Instant::now() < deadline {
-            worker.poll_preloaded_next();
-            std::thread::sleep(Duration::from_millis(5));
+            if let Ok(cmd) = worker.rx.recv_timeout(Duration::from_millis(20)) {
+                worker.handle(cmd);
+            }
         }
         assert!(worker.prepared_next.as_ref().is_some_and(|(id, _)| *id == 2), "expected background preloader to open next deck");
         // Manual Load (user clicks Next) reuses the preloaded deck and clears prepared_next.
@@ -1219,19 +1353,18 @@ mod tests {
 
     #[test]
     fn pending_youtube_load_handles_pause_seek_and_superseding_load_without_blocking() {
-        let (_, commands) = mpsc::channel();
+        let (cmd_tx, commands) = mpsc::channel();
         let (events, _) = mpsc::channel();
         let shared = Arc::new(Shared::new());
         let load_epoch = Arc::new(AtomicU64::new(1));
         let settings = AudioSettings { crossfade_ms: 0, eq_enabled: false, eq_gains: [0.0; 6] };
-        let mut worker = Worker::new(commands, events, shared.clone(), load_epoch.clone(), settings, true, || {});
+        let mut worker = Worker::new(cmd_tx, commands, events, shared.clone(), load_epoch.clone(), settings, true, || {});
 
         // Simulate an in-flight slow YouTube open that hasn't delivered a deck yet.
-        let (tx, rx) = mpsc::channel();
         worker.active_epoch = 1;
         worker.shared.loaded.store(true, Ordering::Relaxed);
         worker.shared.paused.store(false, Ordering::Relaxed);
-        worker.loading = Some(PendingLoad { epoch: 1, id: 10, start_ms: 0, play: true, rx });
+        worker.loading = Some(PendingLoad { epoch: 1, id: 10, start_ms: 0, play: true, gain_override: None });
 
         // Pause and Seek update the pending load immediately without waiting for network completion.
         assert!(worker.handle(Cmd::Pause));
@@ -1244,19 +1377,20 @@ mod tests {
 
         // When the deck finally arrives, it lands seeked to 25_000 and honors paused=true.
         let deck = Deck::open(&demo(10, 3, 60_000)).unwrap();
-        tx.send(Ok(deck)).unwrap();
-        worker.poll_loading_deck();
+        assert!(worker.handle(Cmd::DeckLoaded { epoch: 1, id: 10, result: Ok(deck) }));
         assert!(worker.loading.is_none());
         assert_eq!(worker.current.as_ref().unwrap().id, 10);
         assert!(shared.is_paused());
         assert!((24_900..25_200).contains(&shared.position_ms.load(Ordering::Relaxed)));
 
         // If a newer epoch supersedes an in-flight load, its late result is discarded cleanly.
-        let (tx2, rx2) = mpsc::channel();
         load_epoch.store(2, Ordering::Release);
-        worker.loading = Some(PendingLoad { epoch: 1, id: 99, start_ms: 0, play: true, rx: rx2 });
-        tx2.send(Ok(Deck::open(&demo(99, 4, 30_000)).unwrap())).unwrap();
-        worker.poll_loading_deck();
+        worker.loading = Some(PendingLoad { epoch: 1, id: 99, start_ms: 0, play: true, gain_override: None });
+        assert!(worker.handle(Cmd::DeckLoaded {
+            epoch: 1,
+            id: 99,
+            result: Ok(Deck::open(&demo(99, 4, 30_000)).unwrap()),
+        }));
         assert!(worker.loading.is_none());
         assert_eq!(worker.current.as_ref().unwrap().id, 10);
     }
@@ -1364,8 +1498,8 @@ mod http_range {
     use std::collections::VecDeque;
     use std::io::{self, Read, Seek, SeekFrom};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::Instant;
 
     use symphonia::core::io::MediaSource;
@@ -1395,6 +1529,72 @@ mod http_range {
     }
 
     const MAX_STREAM_REFRESHES: u8 = 3;
+    const READAHEAD_WORKERS: usize = 2;
+
+    struct PrefetchJob {
+        agent: reqwest::blocking::Client,
+        stream: ResolvedStream,
+        start: u64,
+        end: u64,
+        total_len: u64,
+        cancel: CancelSignal,
+        stop: Arc<AtomicBool>,
+        reply: Sender<Result<Vec<u8>, RangeErr>>,
+    }
+
+    struct ReadaheadPool {
+        queue: Mutex<VecDeque<PrefetchJob>>,
+        wake: Condvar,
+    }
+
+    impl ReadaheadPool {
+        fn global() -> &'static Arc<Self> {
+            static POOL: OnceLock<Arc<ReadaheadPool>> = OnceLock::new();
+            POOL.get_or_init(|| {
+                let pool = Arc::new(ReadaheadPool {
+                    queue: Mutex::new(VecDeque::new()),
+                    wake: Condvar::new(),
+                });
+                for i in 0..READAHEAD_WORKERS {
+                    let p = pool.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("ytm-readahead-{i}"))
+                        .spawn(move || loop {
+                            let job = {
+                                let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(j) = q.pop_front() {
+                                        break j;
+                                    }
+                                    q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            if job.stop.load(Ordering::Acquire) || job.cancel.is_cancelled() {
+                                continue;
+                            }
+                            let res = HttpRangeSource::fetch_full_range(
+                                &job.agent,
+                                &job.stream,
+                                job.start,
+                                job.end,
+                                Some(job.total_len),
+                                &job.cancel,
+                            )
+                            .map(|(_, data)| data);
+                            let _ = job.reply.send(res);
+                        });
+                }
+                pool
+            })
+        }
+
+        fn submit(&self, job: PrefetchJob) {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.retain(|j| !j.stop.load(Ordering::Acquire) && !j.cancel.is_cancelled());
+            q.push_back(job);
+            self.wake.notify_one();
+        }
+    }
 
     pub(crate) struct HttpRangeSource {
         agent: reqwest::blocking::Client,
@@ -1674,26 +1874,18 @@ mod http_range {
                 return;
             }
             let end = (start + CHUNK_SIZE as u64 - 1).min(self.total_len - 1);
-            let agent = self.agent.clone();
-            let stream = self.stream.clone();
-            let total_len = self.total_len;
-            let cancel = self.cancel.clone();
-            let stop = self.prefetch_stop.clone();
             let (tx, rx) = mpsc::channel();
-            if std::thread::Builder::new()
-                .name("ytm-readahead".into())
-                .spawn(move || {
-                    if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
-                        return;
-                    }
-                    let res = Self::fetch_full_range(&agent, &stream, start, end, Some(total_len), &cancel)
-                        .map(|(_, data)| data);
-                    let _ = tx.send(res);
-                })
-                .is_ok()
-            {
-                self.prefetch = Some((chunk_idx, Mutex::new(rx)));
-            }
+            ReadaheadPool::global().submit(PrefetchJob {
+                agent: self.agent.clone(),
+                stream: self.stream.clone(),
+                start,
+                end,
+                total_len: self.total_len,
+                cancel: self.cancel.clone(),
+                stop: self.prefetch_stop.clone(),
+                reply: tx,
+            });
+            self.prefetch = Some((chunk_idx, Mutex::new(rx)));
         }
 
         fn insert_cached_chunk(&mut self, chunk_idx: u64, data: Vec<u8>) {
@@ -2283,6 +2475,79 @@ mod http_range {
             };
             assert_eq!(err.kind(), io::ErrorKind::Interrupted);
             assert_eq!(resolves.load(Ordering::Relaxed), 0);
+        }
+
+        #[test]
+        fn paused_engine_parks_audio_thread_without_polling() {
+            let e = crate::audio::Engine::start_silent(
+                crate::audio::AudioSettings { crossfade_ms: 0, eq_enabled: false, eq_gains: [0.0; 6] },
+                || {},
+            );
+            thread::sleep(Duration::from_millis(30));
+            let before = e.shared.worker_ticks.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(120));
+            let after = e.shared.worker_ticks.load(Ordering::Relaxed);
+            assert_eq!(
+                after, before,
+                "idle paused audio worker must park in rx.recv() with 0 wakeups (ticks {before} -> {after})"
+            );
+        }
+
+        #[test]
+        fn cubic_resampler_preserves_44k_to_48k_sine_purity() {
+            struct SineSource {
+                rate: u32,
+                hz: f64,
+                pos: u64,
+                total: u64,
+            }
+            impl crate::audio::Source for SineSource {
+                fn rate(&self) -> u32 { self.rate }
+                fn duration_ms(&self) -> u64 { self.total * 1000 / self.rate as u64 }
+                fn fill(&mut self, out: &mut VecDeque<f32>) -> bool {
+                    if self.pos >= self.total { return false; }
+                    let end = (self.pos + 512).min(self.total);
+                    for f in self.pos..end {
+                        let s = (std::f64::consts::TAU * self.hz * f as f64 / self.rate as f64).sin() as f32;
+                        out.push_back(s);
+                        out.push_back(s);
+                    }
+                    self.pos = end;
+                    true
+                }
+                fn seek(&mut self, ms: u64) -> Option<u64> {
+                    self.pos = ms * self.rate as u64 / 1000;
+                    Some(ms)
+                }
+            }
+            let mut deck = crate::audio::Deck {
+                id: 1,
+                spec: crate::audio::SourceSpec::Demo { seed: 0, duration_ms: 500 },
+                src: Box::new(SineSource { rate: 44_100, hz: 2_000.0, pos: 0, total: 22_050 }),
+                buf: VecDeque::new(),
+                frac: 0.0,
+                prev_l: 0.0,
+                prev_r: 0.0,
+                has_prev: false,
+                consumed: 0.0,
+                base_ms: 0,
+                ended: false,
+                gain: 1.0,
+                tempo_map: None,
+            };
+            let mut out = vec![0.0f32; 4096 * 2];
+            let got = deck.pull(&mut out, 48_000.0);
+            assert_eq!(got, 4096);
+            let mut err_sq = 0.0f64;
+            let mut sig_sq = 0.0f64;
+            for i in 16..got {
+                let expected = (std::f64::consts::TAU * 2_000.0 * i as f64 / 48_000.0).sin();
+                let actual = out[i * 2] as f64;
+                err_sq += (actual - expected).powi(2);
+                sig_sq += expected * expected;
+            }
+            let nrmse = (err_sq / sig_sq).sqrt();
+            assert!(nrmse < 0.004, "expected clean cubic Hermite resampling, got NRMSE={nrmse:.6}");
         }
     }
 }

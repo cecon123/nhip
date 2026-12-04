@@ -123,8 +123,32 @@ impl Source for FileSource {
                     let n = buf.samples_interleaved();
                     self.scratch.resize(n, 0.0);
                     buf.copy_to_slice_interleaved(&mut self.scratch);
+                    out.reserve((n / channels) * 2);
                     for frame in self.scratch.chunks_exact(channels) {
-                        let (l, r) = if channels == 1 { (frame[0], frame[0]) } else { (frame[0], frame[1]) };
+                        let (l, r) = match channels {
+                            1 => (frame[0], frame[0]),
+                            2 => (frame[0], frame[1]),
+                            3 => {
+                                // L, R, C -> fold center at -3 dB.
+                                let c = frame[2] * 0.7071;
+                                ((frame[0] + c) * 0.7071, (frame[1] + c) * 0.7071)
+                            }
+                            4 => {
+                                // Quad L, R, Ls, Rs.
+                                ((frame[0] + frame[2] * 0.7071) * 0.7071, (frame[1] + frame[3] * 0.7071) * 0.7071)
+                            }
+                            _ => {
+                                // 5.1 / 7.1 ITU downmix: L, R, C, LFE, Ls, Rs (, Lb, Rb).
+                                let c = frame[2] * 0.7071;
+                                let mut sl = frame[4] * 0.7071;
+                                let mut sr = frame[5] * 0.7071;
+                                if channels >= 8 {
+                                    sl += frame[6] * 0.5;
+                                    sr += frame[7] * 0.5;
+                                }
+                                ((frame[0] + c + sl) * 0.58, (frame[1] + c + sr) * 0.58)
+                            }
+                        };
                         out.push_back(l);
                         out.push_back(r);
                     }

@@ -189,8 +189,9 @@ fn window(source: &mut dyn Source) -> Option<VecDeque<f32>> {
     if !(32_000..=192_000).contains(&rate) {
         return None;
     }
-    let mut pcm = VecDeque::new();
-    while pcm.len() < (rate * WINDOW_SECONDS * 2) as usize && source.fill(&mut pcm) {}
+    let target_samples = (rate * WINDOW_SECONDS * 2) as usize;
+    let mut pcm = VecDeque::with_capacity(target_samples);
+    while pcm.len() < target_samples && source.fill(&mut pcm) {}
     (!pcm.is_empty()).then_some(pcm)
 }
 
@@ -508,6 +509,9 @@ mod tests {
             src: Box::new(in_file),
             buf: VecDeque::new(),
             frac: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            has_prev: false,
             consumed: 0.0,
             base_ms: 0,
             ended: false,

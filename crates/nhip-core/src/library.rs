@@ -108,9 +108,12 @@ impl Track {
     }
 
     pub fn load_spec(&self, level: NormLevel, normalize: bool, transition: Transition) -> LoadSpec {
-        let source = match self.demo_seed() {
-            Some(seed) => SourceSpec::Demo { seed, duration_ms: self.duration_ms },
-            None => SourceSpec::File(self.path.clone()),
+        let source = if let Some(seed) = self.demo_seed() {
+            SourceSpec::Demo { seed, duration_ms: self.duration_ms }
+        } else if let Some(video_id) = self.youtube_id() {
+            SourceSpec::YouTube { video_id: video_id.to_owned() }
+        } else {
+            SourceSpec::File(self.path.clone())
         };
         LoadSpec { id: self.id, source, duration_ms: self.duration_ms, gain_db: self.gain_db(level, normalize), transition }
     }
@@ -210,10 +213,8 @@ impl Library {
 
     pub fn reindex(&mut self) {
         let mut all: Vec<&Arc<Track>> = self.tracks.values().collect();
-        all.sort_by(|a, b| {
-            let ka = (fold(&a.artist), fold(&a.album), a.disc_no.unwrap_or(1), a.track_no.unwrap_or(9999), fold(&a.title));
-            let kb = (fold(&b.artist), fold(&b.album), b.disc_no.unwrap_or(1), b.track_no.unwrap_or(9999), fold(&b.title));
-            ka.cmp(&kb)
+        all.sort_by_cached_key(|a| {
+            (fold(&a.artist), fold(&a.album), a.disc_no.unwrap_or(1), a.track_no.unwrap_or(9999), fold(&a.title))
         });
         self.order = all.iter().map(|t| t.id).collect();
 
@@ -247,9 +248,9 @@ impl Library {
             }
         }
         self.albums = albums.into_values().collect();
-        self.albums.sort_by_key(|a| fold(&a.title));
+        self.albums.sort_by_cached_key(|a| fold(&a.title));
         self.artists = artists.into_values().collect();
-        self.artists.sort_by_key(|a| fold(&a.name));
+        self.artists.sort_by_cached_key(|a| fold(&a.name));
         self.album_index = self.albums.iter().enumerate().map(|(i, a)| (a.key.clone(), i)).collect();
         self.artist_index = self.artists.iter().enumerate().map(|(i, a)| (a.name.clone(), i)).collect();
     }
@@ -284,13 +285,30 @@ pub fn fold(s: &str) -> String {
     out
 }
 
-/// Splits "A, B & C feat. D" into separate artists, leaving single names untouched.
+/// Splits "A, B & C feat. D" into separate artists in a single pass, leaving single names untouched.
 pub fn split_artists(s: &str) -> Vec<String> {
-    let mut text = s.to_string();
-    for sep in [" feat. ", " ft. ", " featuring ", " & ", " x ", " X ", "; ", "/"] {
-        text = text.replace(sep, ",");
+    const SEPS: [&str; 9] = [" featuring ", " feat. ", " ft. ", " & ", " x ", " X ", "; ", ",", "/"];
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(sep) = SEPS.iter().find(|&&sep| s[i..].starts_with(sep)) {
+            let seg = s[start..i].trim();
+            if !seg.is_empty() {
+                parts.push(seg.to_string());
+            }
+            i += sep.len();
+            start = i;
+        } else {
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
     }
-    let parts: Vec<String> = text.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
     if parts.is_empty() {
         vec![s.to_string()]
     } else {
@@ -1018,6 +1036,91 @@ impl UserData {
     }
 }
 
+/// Precomputed folded-artist taste affinity index so Home/Autoplay ranking runs in O(1)
+/// per candidate instead of rescanning all likes, plays, skips, and history on every call.
+#[derive(Clone, Debug, Default)]
+pub struct TasteIndex {
+    artist_scores: HashMap<String, i32>,
+}
+
+impl TasteIndex {
+    pub fn build(lib: &Library, data: &UserData) -> Self {
+        let mut artist_scores: HashMap<String, i32> = HashMap::new();
+        let mut seen_followed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for a in &data.followed_artists {
+            let key = fold(a.trim());
+            if !key.is_empty() && seen_followed.insert(key.clone()) {
+                *artist_scores.entry(key).or_insert(0) += 6;
+            }
+        }
+        let mut add_track_artists = |artist_str: &str, delta: i32| {
+            let mut seen = std::collections::HashSet::new();
+            for artist in split_artists(artist_str) {
+                let key = fold(artist.trim());
+                if !key.is_empty() && seen.insert(key.clone()) {
+                    *artist_scores.entry(key).or_insert(0) += delta;
+                }
+            }
+        };
+        for entry in &data.liked {
+            if data.hidden_tracks.contains(&entry.id) {
+                continue;
+            }
+            if let Some(t) = lib.tracks.get(&entry.id) {
+                add_track_artists(&t.artist, 3);
+            }
+        }
+        for (&id, &plays) in &data.play_counts {
+            if data.hidden_tracks.contains(&id) {
+                continue;
+            }
+            if let Some(t) = lib.tracks.get(&id) {
+                add_track_artists(&t.artist, (plays.min(5) as i32) * 2);
+            }
+        }
+        for (&id, &skips) in &data.skip_counts {
+            if let Some(t) = lib.tracks.get(&id) {
+                add_track_artists(&t.artist, -((skips.min(4) as i32) * 2));
+            }
+        }
+        for &id in data.listening_history.iter().take(20) {
+            if let Some(t) = lib.tracks.get(&id) {
+                add_track_artists(&t.artist, 1);
+            }
+        }
+        Self { artist_scores }
+    }
+
+    pub fn artist_affinity(&self, artist_name: &str) -> i32 {
+        let key = fold(artist_name.trim());
+        if key.is_empty() {
+            0
+        } else {
+            self.artist_scores.get(&key).copied().unwrap_or(0)
+        }
+    }
+
+    pub fn score_recommendation(&self, data: &UserData, id: TrackId, artist_str: &str) -> i32 {
+        if data.hidden_tracks.contains(&id) {
+            return i32::MIN / 2;
+        }
+        let mut score = 0_i32;
+        for artist in split_artists(artist_str) {
+            score += self.artist_affinity(&artist);
+        }
+        if let Some(&plays) = data.play_counts.get(&id) {
+            score += plays.min(3) as i32;
+        }
+        if let Some(&skips) = data.skip_counts.get(&id) {
+            score -= (skips.min(5) as i32) * 4;
+        }
+        if data.listening_history.iter().take(8).any(|&h| h == id) {
+            score -= 6;
+        }
+        score
+    }
+}
+
 fn installed_data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Nhip")
 }
@@ -1117,9 +1220,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn save_user_at(path: &Path, data: &UserData) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(data)?;
-    // Keep a rolling `.bak` copy of the last valid on-disk file before replacing it.
+    // Keep a rolling `.bak` copy of the last valid on-disk file without allocating a full JSON DOM.
     if let Ok(prev) = std::fs::read(path) {
-        if serde_json::from_slice::<serde_json::Value>(&prev).is_ok() {
+        if serde_json::from_slice::<serde::de::IgnoredAny>(&prev).is_ok() {
             let _ = write_atomic(&user_backup_path(path), &prev);
         }
     }
@@ -1672,5 +1775,38 @@ mod tests {
         assert!(kept_ids.contains(&tracks[8].id));
         assert!(kept_ids.contains(&tracks[7].id));
         assert!(!kept_ids.contains(&tracks[2].id));
+    }
+
+    #[test]
+    fn taste_index_matches_full_score_recommendation() {
+        let lib = Library::new(demo_tracks());
+        let mut data = UserData::default();
+        let t0 = lib.order[0];
+        let t1 = lib.order[1];
+        let t2 = lib.order[2];
+        let a0 = lib.track(t0).unwrap().artist.clone();
+        data.followed_artists.insert(a0);
+        data.toggle_like(t0);
+        data.record_play_complete(t1);
+        data.record_play_complete(t1);
+        data.record_fast_skip(t2);
+        data.record_listen(t0);
+        data.record_listen(t1);
+        let idx = TasteIndex::build(&lib, &data);
+        for &id in &lib.order {
+            let t = lib.track(id).unwrap();
+            assert_eq!(
+                idx.artist_affinity(&t.artist),
+                data.artist_affinity(&lib, &t.artist),
+                "artist_affinity mismatch for {}",
+                t.artist
+            );
+            assert_eq!(
+                idx.score_recommendation(&data, id, &t.artist),
+                data.score_recommendation(&lib, id, &t.artist),
+                "score_recommendation mismatch for {}",
+                t.title
+            );
+        }
     }
 }
