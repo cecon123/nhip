@@ -99,7 +99,8 @@ fn open_outgoing(current: &SourceSpec, cancel: CancelSignal) -> Option<FileSourc
     match current {
         SourceSpec::File(path) => FileSource::open(path).ok(),
         SourceSpec::YouTube { video_id } => {
-            let media = HttpRangeSource::open(video_id.clone(), cancel).ok()?;
+            // AutoMix immediately seeks to `duration - 12s`; skip prefetching unused chunk 1.
+            let media = HttpRangeSource::open_no_prefetch(video_id.clone(), cancel).ok()?;
             FileSource::from_media_source(Box::new(media), Some("m4a")).ok()
         }
         SourceSpec::Demo { .. } => None,

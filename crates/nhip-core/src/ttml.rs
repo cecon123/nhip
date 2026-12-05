@@ -252,9 +252,17 @@ fn read_line(paragraph: Node<'_, '_>, absolute: bool, line_only: bool) -> io::Re
         .start
         .or_else(|| spans.iter().map(|span| span.start_ms).min())
         .or_else(|| interval.end.map(|_| 0));
-    let right_align = paragraph
-        .attribute((METADATA, "agent"))
-        .is_some_and(|a| !a.is_empty() && !a.eq_ignore_ascii_case("v1") && !a.eq_ignore_ascii_case("v0"));
+    // Restrict right-alignment strictly to word-synced opposite solo vocalists (never v1000/group choruses, LL-026).
+    let right_align = !spans.is_empty()
+        && paragraph.attribute((METADATA, "agent")).is_some_and(|a| {
+            let low = a.trim().to_ascii_lowercase();
+            !low.is_empty()
+                && low != "v1"
+                && low != "v0"
+                && low != "v1000"
+                && low != "v2000"
+                && !low.contains("group")
+        });
     Ok(LyricLine {
         text,
         time_ms,
@@ -320,5 +328,29 @@ mod tests {
         ] {
             assert!(parse(xml).is_err());
         }
+    }
+
+    #[test]
+    fn only_word_synced_non_group_opposite_vocalists_right_align() {
+        let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:i="http://music.apple.com/lyric-ttml-internal" i:timing="Word">
+            <head><metadata>
+                <ttm:agent xml:id="v1" type="person"/>
+                <ttm:agent xml:id="v2" type="person"/>
+                <ttm:agent xml:id="v1000" type="group"/>
+            </metadata></head>
+            <body><div>
+                <p begin="1s" end="2s" ttm:agent="v1"><span begin="1s" end="2s">Lead</span></p>
+                <p begin="2s" end="3s" ttm:agent="v2"><span begin="2s" end="3s">Duet</span></p>
+                <p begin="3s" end="4s" ttm:agent="v1000"><span begin="3s" end="4s">Chorus</span></p>
+                <p begin="4s" end="5s" ttm:agent="v2">Line only opposite</p>
+            </div></body></tt>"#;
+        let lyrics = parse(xml).unwrap();
+        assert_eq!(lyrics.lines.len(), 4);
+        assert!(!lyrics.lines[0].right_align, "lead vocalist stays left-aligned");
+        assert!(lyrics.lines[1].right_align, "word-synced v2 opposite vocalist right-aligns");
+        assert!(!lyrics.lines[2].right_align, "group/v1000 chorus stays left-aligned");
+        assert!(!lyrics.lines[3].right_align, "line-only lyrics without word spans stay left-aligned");
     }
 }

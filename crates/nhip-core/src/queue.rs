@@ -184,6 +184,24 @@ impl Player {
         self.next_context_pos().map(|p| self.context[self.order[p]])
     }
 
+    /// Drops `id` from the upcoming queue or advances the context cursor past it without
+    /// overwriting `self.current` (used when preloading the next track fails mid-playback).
+    pub fn skip_upcoming(&mut self, id: TrackId) -> bool {
+        if self.queue.front() == Some(&id) {
+            self.queue.pop_front();
+            return true;
+        }
+        if self.repeat != Repeat::Track {
+            if let Some(next) = self.next_context_pos() {
+                if self.context[self.order[next]] == id && next != self.pos {
+                    self.pos = next;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn next_context_pos(&self) -> Option<usize> {
         if self.order.is_empty() {
             return None;

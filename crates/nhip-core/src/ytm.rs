@@ -385,6 +385,10 @@ fn clear_ytm_visitor() {
 
 fn fetch_ytm_visitor_id() -> Result<String, Error> {
     let agent = stream_http_agent();
+    // Try the lightweight ~2 KB InnerTube visitor API first before downloading 1-2 MB HTML.
+    if let Ok(vd) = fetch_visitor_id_api(agent) {
+        return Ok(vd);
+    }
     if let Ok(resp) = agent
         .get(YTM_ORIGIN)
         .timeout(Duration::from_secs(8))
@@ -401,7 +405,7 @@ fn fetch_ytm_visitor_id() -> Result<String, Error> {
             }
         }
     }
-    fetch_visitor_id_api(agent).map_err(|_| Error::Network)
+    Err(Error::Network)
 }
 
 fn ytm_visitor_id() -> Result<String, Error> {
@@ -412,12 +416,23 @@ fn ytm_visitor_id() -> Result<String, Error> {
     {
         return Ok(cached);
     }
+    // Single-flight dedup so 4 parallel `search()` threads never stampede visitor fetch on cold start.
+    static FETCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _flight = FETCH_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = ytm_visitor_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(cached);
+    }
     let fresh = fetch_ytm_visitor_id()?;
     let mut guard = ytm_visitor_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(fresh.clone());
-    }
-    Ok(guard.clone().unwrap_or(fresh))
+    *guard = Some(fresh.clone());
+    Ok(fresh)
 }
 
 fn innertube_post(
@@ -448,10 +463,9 @@ fn innertube_post(
             "clientName": "WEB_REMIX",
             "clientVersion": ytm_client_version(),
             "hl": "en",
-            "user": {},
         }),
     };
-    body.insert("context".into(), json!({ "client": client_obj }));
+    body.insert("context".into(), json!({ "client": client_obj, "user": {} }));
     body.append(&mut fields);
 
     let payload = serde_json::to_vec(&Value::Object(body)).map_err(|_| Error::Format)?;
@@ -469,7 +483,11 @@ fn innertube_post(
         .map_err(|_| Error::Network)?;
 
     let status = resp.status().as_u16();
-    if matches!(status, 401 | 403 | 404 | 410) {
+    if matches!(status, 401 | 403) {
+        clear_ytm_visitor();
+        return Err(Error::Unavailable);
+    }
+    if matches!(status, 404 | 410) {
         return Err(Error::Unavailable);
     }
     if !(200..300).contains(&status) {
@@ -527,10 +545,18 @@ fn fetch_radio(video_id: &str) -> Result<Page, Error> {
 }
 
 fn parse_lyrics_browse_id(next_json: &Value) -> Option<String> {
-    next_json
-        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/1/tabRenderer/endpoint/browseEndpoint/browseId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let tabs = next_json
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(Value::as_array)?;
+    tabs.iter()
+        .filter_map(|t| t.pointer("/tabRenderer/endpoint/browseEndpoint/browseId").and_then(Value::as_str))
+        .find(|id| id.starts_with("MPLYt_"))
+        .or_else(|| {
+            tabs.get(1)
+                .and_then(|t| t.pointer("/tabRenderer/endpoint/browseEndpoint/browseId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .map(str::to_owned)
 }
 
@@ -543,6 +569,7 @@ fn parse_ytm_lyrics_response(json: &Value) -> Option<crate::lrc::Lyrics> {
         .collect();
     let mut lyrics = crate::lrc::Lyrics::parse(&text);
     lyrics.provider = Some("YouTube Music");
+    lyrics.source = Some("youtube".into());
     (!lyrics.lines.is_empty()).then_some(lyrics)
 }
 
@@ -1007,24 +1034,26 @@ fn lyrics_cache_map() -> &'static Mutex<HashMap<String, CachedOnlineLyrics>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CachedOnlineLyrics>>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut map = HashMap::new();
-        let primary = lyrics_cache_file();
-        let raw = std::fs::read_to_string(&primary).or_else(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                let legacy = legacy_lyrics_cache_file();
-                if legacy != primary {
-                    return std::fs::read_to_string(legacy);
+        if !cfg!(test) {
+            let primary = lyrics_cache_file();
+            let raw = std::fs::read_to_string(&primary).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    let legacy = legacy_lyrics_cache_file();
+                    if legacy != primary {
+                        return std::fs::read_to_string(legacy);
+                    }
                 }
-            }
-            Err(err)
-        });
-        if let Ok(raw) = raw {
-            if let Ok(mut parsed) = serde_json::from_str::<HashMap<String, CachedOnlineLyrics>>(&raw) {
-                let now = lyrics_unix_now();
-                parsed.retain(|_, e| now.saturating_sub(e.saved_at_unix) <= LYRICS_DISK_CACHE_TTL_SECS);
-                for entry in parsed.values_mut() {
-                    entry.lyrics.restore_provider_label();
+                Err(err)
+            });
+            if let Ok(raw) = raw {
+                if let Ok(mut parsed) = serde_json::from_str::<HashMap<String, CachedOnlineLyrics>>(&raw) {
+                    let now = lyrics_unix_now();
+                    parsed.retain(|_, e| now.saturating_sub(e.saved_at_unix) <= LYRICS_DISK_CACHE_TTL_SECS);
+                    for entry in parsed.values_mut() {
+                        entry.lyrics.restore_provider_label();
+                    }
+                    map = parsed;
                 }
-                map = parsed;
             }
         }
         Mutex::new(map)
@@ -1064,13 +1093,27 @@ fn put_cached_online_lyrics(key: String, lyrics: crate::lrc::Lyrics, persist_dis
     } else {
         None
     };
-    if let Some(map) = snapshot {
-        let _ = std::thread::Builder::new().name("lyrics-cache-save".into()).spawn(move || {
-            let path = lyrics_cache_file();
-            if let Ok(bytes) = serde_json::to_vec(&map) {
-                let _ = crate::library::write_atomic(&path, &bytes);
-            }
-        });
+    if let Some(_snapshot) = snapshot {
+        // Coalesce concurrent disk saves under one writer lock so an older snapshot never overwrites a newer one.
+        static SAVE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        if !SAVE_PENDING.swap(true, Ordering::AcqRel) {
+            let _ = std::thread::Builder::new().name("lyrics-cache-save".into()).spawn(|| {
+                let _guard = SAVE_LOCK
+                    .get_or_init(|| Mutex::new(()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while SAVE_PENDING.swap(false, Ordering::AcqRel) {
+                    let latest = lyrics_cache_map().lock().ok().map(|c| c.clone());
+                    if let Some(map) = latest {
+                        let path = lyrics_cache_file();
+                        if let Ok(bytes) = serde_json::to_vec(&map) {
+                            let _ = crate::library::write_atomic(&path, &bytes);
+                        }
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -1400,6 +1443,7 @@ fn youtube_lyrics_cancellable(
         .map(|text| {
             let mut l = crate::lrc::Lyrics::parse(&text);
             l.provider = Some("LRCLIB");
+            l.source = Some("lrclib".into());
             l
         })
         .filter(|l| !l.lines.is_empty());
@@ -1693,10 +1737,17 @@ fn parse_search_song_row(mrlir: &Value) -> Option<Item> {
         parts.remove(last_idx);
     }
     let by = parts.first().copied().unwrap_or_default().to_string();
+    let is_play_count = |s: &str| {
+        let low = s.to_lowercase();
+        low.contains("play")
+            || low.contains("view")
+            || low.contains("lượt phát")
+            || low.contains("lượt xem")
+    };
     let album = if !album_from_nav.is_empty() {
         album_from_nav
-    } else if parts.len() >= 2 {
-        parts[1].to_string()
+    } else if let Some(cand) = parts.get(1).copied().filter(|s| !is_play_count(s)) {
+        cand.to_string()
     } else {
         String::new()
     };
@@ -2161,7 +2212,7 @@ fn artist(id: &str) -> Result<Page, Error> {
     if let Some(name) = id.strip_prefix("name:") {
         return artist_by_name(name);
     }
-    let clean_id = id.replacen("MPLA", "", 1);
+    let clean_id = id.strip_prefix("MPLA").unwrap_or(id);
     let fields = serde_json::Map::from_iter([("browseId".into(), json!(clean_id))]);
     let raw = innertube_post("browse", fields, &[], None, Duration::from_secs(10))?;
     let mut page = parse_artist_raw(&raw);
@@ -2182,13 +2233,14 @@ fn parse_artist_raw(json: &Value) -> Page {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let image = hdr
-        .and_then(|h| {
+    let image = hdr.and_then(|h| {
+        best_thumbnail(h, "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails").or_else(|| {
             best_thumbnail(
                 h,
-                "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+                "/foregroundThumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
             )
-        });
+        })
+    });
     let hdr_description = hdr
         .and_then(|h| h.pointer("/description/runs/0/text"))
         .and_then(Value::as_str)
@@ -2275,6 +2327,9 @@ fn parse_artist_song_fallback(row: &Value, default_artist: &str) -> Option<Item>
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
     let dur_ms = row
         .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+        .or_else(|| {
+            row.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/simpleText")
+        })
         .and_then(Value::as_str)
         .map_or(0, duration_ms);
     Some(Item {
@@ -2619,10 +2674,11 @@ fn artist_cache() -> &'static ArtistProfileCache {
             .spawn(move || {
                 while let Ok(name) = rx.recv() {
                     let key = crate::library::fold(name.trim());
-                    let result = artist_by_name(&name).ok().map(Arc::new);
-                    if result.is_none() {
+                    let res = artist_by_name(&name);
+                    if matches!(res, Err(Error::Network)) {
                         clear_ytm_visitor();
                     }
+                    let result = res.ok().map(Arc::new);
                     let cache = artist_cache();
                     if let Ok(mut map) = cache.entries.lock() {
                         map.insert(key.clone(), (result, Instant::now()));
@@ -2774,12 +2830,11 @@ fn album_cache() -> &'static AlbumProfileCache {
                         crate::library::fold(&artist_name),
                         crate::library::fold(&title)
                     );
-                    let result = album_by_title_artist(&title, &artist_name)
-                        .ok()
-                        .map(|(id, p)| (id, Arc::new(p)));
-                    if result.is_none() {
+                    let res = album_by_title_artist(&title, &artist_name);
+                    if matches!(res, Err(Error::Network)) {
                         clear_ytm_visitor();
                     }
+                    let result = res.ok().map(|(id, p)| (id, Arc::new(p)));
                     let cache = album_cache();
                     if let Ok(mut map) = cache.entries.lock() {
                         map.insert(key.clone(), (result, Instant::now()));
@@ -2936,19 +2991,22 @@ fn parse_playlist(json: &Value) -> Option<Page> {
         let token = shelf
             .pointer("/continuations/0/nextContinuationData/continuation")
             .and_then(Value::as_str);
-        (shelf["contents"].as_array()?, title, token)
+        let rows = shelf["contents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        (rows, title, token)
     } else if let Some(shelf) = json.pointer("/continuationContents/musicPlaylistShelfContinuation")
     {
         let token = shelf
             .pointer("/continuations/0/nextContinuationData/continuation")
             .and_then(Value::as_str);
-        (shelf["contents"].as_array()?, None, token)
+        let rows = shelf["contents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        (rows, None, token)
     } else {
         (
             json.pointer(
                 "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems",
             )?
-            .as_array()?,
+            .as_array()?
+            .as_slice(),
             None,
             None,
         )
@@ -3009,7 +3067,13 @@ fn parse_radio(json: &Value, seed: &str) -> Page {
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            let row = entry.get("playlistPanelVideoRenderer")?;
+            let row = entry
+                .get("playlistPanelVideoRenderer")
+                .or_else(|| {
+                    entry.pointer(
+                        "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                    )
+                })?;
             let watch = row.pointer("/navigationEndpoint/watchEndpoint")?;
             if !is_song(watch) {
                 return None;
@@ -3021,10 +3085,15 @@ fn parse_radio(json: &Value, seed: &str) -> Page {
             if !seen.insert(id) {
                 return None;
             }
-            let by = row
-                .pointer("/shortBylineText/runs/0/text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let by: String = row
+                .pointer("/shortBylineText/runs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["text"].as_str())
+                .take_while(|t| *t != " • ")
+                .collect();
+            let by = by.trim();
             let image = row
                 .pointer("/thumbnail/thumbnails")
                 .and_then(Value::as_array)
@@ -3198,6 +3267,9 @@ fn release_kind_from_label(label: &str) -> Option<ReleaseKind> {
 }
 
 fn home_song(card: &Value) -> Option<Item> {
+    if mrlir_greyed_out(card) {
+        return None;
+    }
     let watch = card.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint")?;
     if !is_song(watch) {
         return None;
@@ -3209,6 +3281,9 @@ fn home_song(card: &Value) -> Option<Item> {
     let title = columns
         .pointer("/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")?
         .as_str()?;
+    if title.eq_ignore_ascii_case("song deleted") || title.eq_ignore_ascii_case("deleted video") {
+        return None;
+    }
     let by: String = columns
         .pointer("/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
         .and_then(Value::as_array)
@@ -3241,6 +3316,11 @@ fn home_song(card: &Value) -> Option<Item> {
         .find_map(|thumb| thumb["url"].as_str().and_then(image_url));
     let mut dur_ms = card
         .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+        .or_else(|| {
+            card.pointer(
+                "/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/simpleText",
+            )
+        })
         .and_then(Value::as_str)
         .map_or(0, duration_ms);
     if dur_ms == 0 {
@@ -3891,5 +3971,113 @@ mod tests {
         assert!(res.is_none());
         assert_eq!(updates, 0);
         assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn parse_playlist_handles_empty_playlist_and_search_strips_play_count_from_album() {
+        // Empty playlist omits `musicPlaylistShelfRenderer.contents`.
+        let empty_pl = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveHeaderRenderer": {
+                                            "title": {"runs": [{"text": "Empty List"}]}
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{"musicPlaylistShelfRenderer": {"playlistId": "PL_empty"}}]
+                        }
+                    }
+                }
+            }
+        });
+        let pl = parse_playlist(&empty_pl).expect("empty playlist must succeed");
+        assert_eq!(pl.title, "Empty List");
+        assert!(pl.items.is_empty());
+
+        // Search song row whose third subtitle token is play/view count must not populate `album`.
+        let row = json!({
+            "playlistItemData": {"videoId": "dQw4w9WgXcQ"},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Never Gonna"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Song"},
+                    {"text": " • "},
+                    {"text": "Rick Astley"},
+                    {"text": " • "},
+                    {"text": "5.4M plays"},
+                    {"text": " • "},
+                    {"text": "3:33"}
+                ]}}}
+            ]
+        });
+        let song = parse_search_song_row(&row).expect("song parsed");
+        assert_eq!(song.by, "Rick Astley");
+        assert!(song.album.is_empty(), "play count leaked into album: {:?}", song.album);
+        assert_eq!(song.duration_ms, 213_000);
+
+        // Radio wrapper (`playlistPanelVideoWrapperRenderer`) + multi-artist runs.
+        let radio = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoWrapperRenderer": {
+                                                            "primaryRenderer": {
+                                                                "playlistPanelVideoRenderer": {
+                                                                    "videoId": "abcDEF12345",
+                                                                    "navigationEndpoint": {
+                                                                        "watchEndpoint": {
+                                                                            "videoId": "abcDEF12345",
+                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                "watchEndpointMusicConfig": {
+                                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    "title": {"runs": [{"text": "Duet Song"}]},
+                                                                    "shortBylineText": {"runs": [
+                                                                        {"text": "Artist A"},
+                                                                        {"text": " & "},
+                                                                        {"text": "Artist B"}
+                                                                    ]},
+                                                                    "lengthText": {"runs": [{"text": "4:00"}]}
+                                                                }
+                                                            }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let radio_page = parse_radio(&radio, "seed0000000");
+        assert_eq!(radio_page.items.len(), 1);
+        assert_eq!(radio_page.items[0].title, "Duet Song");
+        assert_eq!(radio_page.items[0].by, "Artist A & Artist B");
+        assert_eq!(radio_page.items[0].duration_ms, 240_000);
     }
 }

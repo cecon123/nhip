@@ -12,9 +12,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::Shared;
 
-/// Post-DSP ring size: small enough for instantaneous EQ/gain response (~160 ms) while
-/// absorbing OS audio scheduler jitter. Network jitter is absorbed upstream by HttpRangeSource.
-const RING_MS: u64 = 160;
+/// Post-DSP ring size: responsive EQ/gain latency (~320 ms) while safely absorbing OS audio
+/// scheduler / Bluetooth / Windows virtual-driver bursts (LL-030). Network jitter is absorbed
+/// upstream by HttpRangeSource.
+const RING_MS: u64 = 320;
 const FALLBACK_DRIVER_LATENCY_MS: u64 = if cfg!(windows) { 50 } else { 20 };
 
 #[inline]
@@ -110,19 +111,17 @@ impl Pull {
                 // Fast sequential read across the ring's two contiguous slices (handles odd split too).
                 let mut iter = s1.iter().chain(s2.iter()).copied();
                 for frame in data.chunks_exact_mut(ch).take(avail_frames) {
+                    self.level += (target - self.level) * smoothing;
+                    if paused && self.level < 0.001 {
+                        self.level = 0.0;
+                        break;
+                    }
                     let l = iter.next().unwrap_or(0.0);
                     let r = iter.next().unwrap_or(0.0);
-                    self.level += (target - self.level) * smoothing;
-                    let lv = if paused && self.level < 0.001 {
-                        self.level = 0.0;
-                        0.0
-                    } else {
-                        self.level
-                    };
-                    write_frame(frame, l * lv, r * lv);
+                    write_frame(frame, l * self.level, r * self.level);
                     written_frames += 1;
                 }
-                chunk.commit_all();
+                chunk.commit(written_frames * 2);
             }
         }
 
@@ -241,80 +240,52 @@ mod macos_device_monitor {
             listener: ListenerProc,
             client_data: *mut c_void,
         ) -> OSStatus;
-        fn AudioObjectRemovePropertyListener(
-            object_id: AudioObjectID,
-            address: *const AudioObjectPropertyAddress,
-            listener: ListenerProc,
-            client_data: *mut c_void,
-        ) -> OSStatus;
     }
+
+    static DEVICE_CHANGE_GEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
     unsafe extern "C" fn on_default_device_changed(
         _object_id: AudioObjectID,
         _num_addresses: u32,
         _addresses: *const AudioObjectPropertyAddress,
-        client_data: *mut c_void,
+        _client_data: *mut c_void,
     ) -> OSStatus {
-        if !client_data.is_null() {
-            // SAFETY: client_data points to the live Arc<AtomicBool> owned by DefaultDeviceGuard
-            // until AudioObjectRemovePropertyListener finishes in Drop.
-            let flag = unsafe { &*(client_data as *const AtomicBool) };
-            flag.store(true, Ordering::Relaxed);
-        }
+        DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
         0
     }
 
+    /// Process-lifetime listener with zero heap pointer passed to CoreAudio (eliminates UAF on drop).
     pub(super) struct DefaultDeviceGuard {
-        raw_flag: *const AtomicBool,
-        _registered: bool,
+        baseline_gen: u64,
     }
-
-    // SAFETY: CoreAudio invokes the listener on its own HAL thread; raw_flag points into an Arc
-    // kept alive for the exact lifetime of this guard and freed only after unregistering.
-    unsafe impl Send for DefaultDeviceGuard {}
 
     impl DefaultDeviceGuard {
-        pub(super) fn register(failed: Arc<AtomicBool>) -> Option<Self> {
-            let addr = AudioObjectPropertyAddress {
-                selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-            };
-            let raw_flag = Arc::into_raw(failed);
-            let status = unsafe {
-                AudioObjectAddPropertyListener(
-                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                    &addr,
-                    on_default_device_changed,
-                    raw_flag as *mut c_void,
-                )
-            };
-            if status == 0 {
-                Some(Self { raw_flag, _registered: true })
-            } else {
-                // SAFETY: listener was not registered; reclaim Arc refcount immediately.
-                unsafe { drop(Arc::from_raw(raw_flag)) };
-                None
-            }
+        pub(super) fn register() -> Option<Self> {
+            let ok = *REGISTERED.get_or_init(|| {
+                let addr = AudioObjectPropertyAddress {
+                    selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                    scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                    element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+                };
+                let status = unsafe {
+                    AudioObjectAddPropertyListener(
+                        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                        &addr,
+                        on_default_device_changed,
+                        std::ptr::null_mut(),
+                    )
+                };
+                status == 0
+            });
+            ok.then(|| Self {
+                baseline_gen: DEVICE_CHANGE_GEN.load(Ordering::Acquire),
+            })
         }
-    }
 
-    impl Drop for DefaultDeviceGuard {
-        fn drop(&mut self) {
-            let addr = AudioObjectPropertyAddress {
-                selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-            };
-            unsafe {
-                let _ = AudioObjectRemovePropertyListener(
-                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                    &addr,
-                    on_default_device_changed,
-                    self.raw_flag as *mut c_void,
-                );
-                drop(Arc::from_raw(self.raw_flag));
-            }
+        pub(super) fn changed(&self) -> bool {
+            DEVICE_CHANGE_GEN.load(Ordering::Acquire) != self.baseline_gen
         }
     }
 }
@@ -361,6 +332,12 @@ impl Output {
     }
 
     pub fn failed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Keepalive::Device { device_guard: Some(ref g), .. } = self._keepalive {
+            if g.changed() {
+                return true;
+            }
+        }
         self.failed.load(Ordering::Relaxed)
     }
 
@@ -425,7 +402,7 @@ impl Output {
         }?;
         stream.play().ok()?;
         #[cfg(target_os = "macos")]
-        let device_guard = macos_device_monitor::DefaultDeviceGuard::register(failed.clone());
+        let device_guard = macos_device_monitor::DefaultDeviceGuard::register();
         Some(Self {
             producer,
             capacity_frames,
@@ -551,11 +528,7 @@ where
                     let measured_ms = delta.as_millis() as u64;
                     if (1..=500).contains(&measured_ms) {
                         let prev = driver_latency_ms.load(Ordering::Relaxed);
-                        let smoothed = if prev == 0 {
-                            measured_ms
-                        } else {
-                            (prev * 7 + measured_ms) / 8
-                        };
+                        let smoothed = (prev * 7 + measured_ms + 4) / 8;
                         driver_latency_ms.store(smoothed, Ordering::Relaxed);
                     }
                 }

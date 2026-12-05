@@ -1137,8 +1137,8 @@ fn portable_cache_dir(exe: &Path) -> Option<PathBuf> {
 
 fn installed_cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(|| installed_data_dir())
-        .join("Nhip")
+        .map(|d| d.join("Nhip"))
+        .unwrap_or_else(installed_data_dir)
 }
 
 pub fn data_dir() -> &'static Path {

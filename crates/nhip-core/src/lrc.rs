@@ -579,6 +579,9 @@ fn parse_stamp(s: &str) -> Option<u64> {
     let (min, rest) = s.split_once(':')?;
     let min: u64 = min.trim().parse().ok()?;
     let secs: f64 = rest.trim().replace(':', ".").parse().ok()?;
+    if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+        return None;
+    }
     Some(min * 60_000 + (secs * 1000.0) as u64)
 }
 
@@ -781,5 +784,13 @@ mod tests {
         assert_eq!(interludes[2].end_ms, 31_000);
         assert_eq!(interludes[3].start_ms, 34_000);
         assert_eq!(interludes[3].end_ms, 40_000);
+    }
+
+    #[test]
+    fn parse_stamp_rejects_nan_negative_and_sixty_plus_seconds() {
+        for bad in ["00:NaN", "00:inf", "00:-1.0", "01:60.0", "01:99.5"] {
+            assert_eq!(parse_stamp(bad), None, "invalid LRC stamp {bad:?} must be rejected");
+        }
+        assert_eq!(parse_stamp("01:59.50"), Some(119_500));
     }
 }

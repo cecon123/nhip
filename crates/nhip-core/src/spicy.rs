@@ -363,7 +363,11 @@ pub fn fetch_for_track_with_state(
         let mut guard = lock
             .lock()
             .map_err(|_| SpicyError::Network("dedup lock poisoned".into()))?;
-        let deadline = Instant::now() + config.timeout.saturating_add(Duration::from_secs(5));
+        let deadline = Instant::now()
+            + config
+                .timeout
+                .saturating_mul(2)
+                .saturating_add(Duration::from_secs(6));
         while guard.is_none() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {

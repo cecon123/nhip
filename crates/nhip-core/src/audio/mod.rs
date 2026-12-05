@@ -199,9 +199,13 @@ impl Engine {
         let _ = self.tx.send(Cmd::SetGain { id, gain_db });
     }
     pub fn play(&self) {
+        if self.has_song() {
+            self.shared.paused.store(false, Ordering::Relaxed);
+        }
         let _ = self.tx.send(Cmd::Play);
     }
     pub fn pause(&self) {
+        self.shared.paused.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Pause);
     }
     pub fn seek(&self, id: TrackId, ms: u64) {
@@ -209,6 +213,7 @@ impl Engine {
     }
     pub fn stop(&self) {
         self.load_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.paused.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
     }
     pub fn apply_settings(&self, s: AudioSettings) {
@@ -350,23 +355,7 @@ impl Deck {
                 let keep_tail = if self.ended { 0 } else { 1 };
                 let take = avail_frames.saturating_sub(keep_tail).min(want_frames - written);
                 if take == 0 {
-                    if self.ended && self.buf.len() < 4 {
-                        break;
-                    }
-                    // Rare case where a single fill yielded 1 frame before EOF.
-                    if avail_frames == 0 {
-                        break;
-                    }
-                    let l = self.buf.pop_front().unwrap_or(0.0);
-                    let r = self.buf.pop_front().unwrap_or(0.0);
-                    self.prev_l = l;
-                    self.prev_r = r;
-                    self.has_prev = true;
-                    out[written * 2] = l * gain;
-                    out[written * 2 + 1] = r * gain;
-                    written += 1;
-                    self.consumed += 1.0;
-                    continue;
+                    break;
                 }
                 for i in 0..take {
                     let l = self.buf.pop_front().unwrap_or(0.0);
@@ -908,17 +897,15 @@ impl<F: Fn()> Worker<F> {
                     self.shared.paused.store(!play, Ordering::Relaxed);
                     let id = spec.id;
                     let cancel = CancelSignal::Epoch { current: self.load_epoch.clone(), expected: epoch };
-                    let tx = self.cmd_tx.clone();
-                    let _ = std::thread::Builder::new().name("audio-open".into()).spawn(move || {
-                        let result = Deck::open_with_cancel(&spec, cancel);
-                        let _ = tx.send(Cmd::DeckLoaded { epoch, id, result });
-                    });
-                    self.loading = Some(PendingLoad { epoch, id, start_ms, play, gain_override: None });
+                    if self.spawn_deck_loader(epoch, id, spec, cancel, false) {
+                        self.loading = Some(PendingLoad { epoch, id, start_ms, play, gain_override: None });
+                    }
                 } else {
                     self.start_deck(&spec, start_ms, epoch);
                     self.prepare_mix();
                     self.shared.paused.store(!play || self.current.is_none(), Ordering::Relaxed);
                 }
+                (self.on_event)();
             }
             Cmd::SetNext(spec) => {
                 self.next = spec;
@@ -932,6 +919,9 @@ impl<F: Fn()> Worker<F> {
                 if let Some(d) = self.current.as_mut().filter(|d| d.id == id) {
                     d.gain = db_to_amp(gain_db);
                 }
+                if let Some(p) = self.loading.as_mut().filter(|p| p.id == id) {
+                    p.gain_override = Some(db_to_amp(gain_db));
+                }
                 if let Some(n) = self.next.as_mut().filter(|n| n.id == id) {
                     n.gain_db = gain_db;
                 }
@@ -943,17 +933,20 @@ impl<F: Fn()> Worker<F> {
                 } else if self.current.is_some() {
                     self.shared.paused.store(false, Ordering::Relaxed);
                 }
+                (self.on_event)();
             }
             Cmd::Pause => {
                 if let Some(pending) = self.loading.as_mut() {
                     pending.play = false;
                 }
                 self.shared.paused.store(true, Ordering::Relaxed);
+                (self.on_event)();
             }
             Cmd::Seek { id, ms } => {
                 if let Some(pending) = self.loading.as_mut().filter(|p| p.id == id) {
                     pending.start_ms = ms;
                     self.shared.position_ms.store(ms, Ordering::Relaxed);
+                    (self.on_event)();
                     return true;
                 }
                 if !self.current.as_ref().is_some_and(|deck| deck.id == id) {
@@ -990,22 +983,22 @@ impl<F: Fn()> Worker<F> {
                     self.current = None;
                     self.shared.loaded.store(true, Ordering::Relaxed);
                     self.shared.position_ms.store(ms, Ordering::Relaxed);
-                    let tx = self.cmd_tx.clone();
-                    let _ = std::thread::Builder::new().name("audio-open".into()).spawn(move || {
-                        let result = Deck::open_with_cancel_mode(&reopen_spec, cancel, true);
-                        let _ = tx.send(Cmd::DeckLoaded { epoch, id: deck_id, result });
-                    });
-                    self.loading = Some(PendingLoad {
-                        epoch,
-                        id: deck_id,
-                        start_ms: ms,
-                        play: was_playing,
-                        gain_override: Some(prev_gain),
-                    });
+                    if self.spawn_deck_loader(epoch, deck_id, reopen_spec, cancel, true) {
+                        self.loading = Some(PendingLoad {
+                            epoch,
+                            id: deck_id,
+                            start_ms: ms,
+                            play: was_playing,
+                            gain_override: Some(prev_gain),
+                        });
+                    }
                 }
-                if self.next.as_ref().is_some_and(|n| n.transition == Transition::AutoMix) {
+                if self.loading.is_none()
+                    && self.next.as_ref().is_some_and(|n| n.transition == Transition::AutoMix)
+                {
                     self.prepare_mix();
                 }
+                (self.on_event)();
             }
             Cmd::Stop => {
                 self.flush_output();
@@ -1015,6 +1008,7 @@ impl<F: Fn()> Worker<F> {
                 self.prepare_mix();
                 self.shared.paused.store(true, Ordering::Relaxed);
                 self.shared.position_ms.store(0, Ordering::Relaxed);
+                (self.on_event)();
             }
             Cmd::Settings(s) => {
                 self.settings = s;
@@ -1029,6 +1023,52 @@ impl<F: Fn()> Worker<F> {
             Cmd::Quit => return false,
         }
         true
+    }
+
+    fn spawn_deck_loader(
+        &mut self,
+        epoch: u64,
+        id: TrackId,
+        spec: LoadSpec,
+        cancel: CancelSignal,
+        force_fresh: bool,
+    ) -> bool {
+        struct UnwindReply {
+            tx: Sender<Cmd>,
+            epoch: u64,
+            id: TrackId,
+            sent: bool,
+        }
+        impl Drop for UnwindReply {
+            fn drop(&mut self) {
+                if !self.sent {
+                    let _ = self.tx.send(Cmd::DeckLoaded {
+                        epoch: self.epoch,
+                        id: self.id,
+                        result: Err("audio loader panicked".into()),
+                    });
+                }
+            }
+        }
+        let tx = self.cmd_tx.clone();
+        match std::thread::Builder::new().name("audio-open".into()).spawn(move || {
+            let mut guard = UnwindReply { tx, epoch, id, sent: false };
+            let result = if force_fresh {
+                Deck::open_with_cancel_mode(&spec, cancel, true)
+            } else {
+                Deck::open_with_cancel(&spec, cancel)
+            };
+            guard.sent = true;
+            let _ = guard.tx.send(Cmd::DeckLoaded { epoch, id, result });
+        }) {
+            Ok(_) => true,
+            Err(e) => {
+                self.shared.loaded.store(false, Ordering::Relaxed);
+                self.shared.paused.store(true, Ordering::Relaxed);
+                self.emit(Event::Error(id, format!("audio-open spawn failed: {e}")));
+                false
+            }
+        }
     }
 
     fn start_deck(&mut self, spec: &LoadSpec, start_ms: u64, epoch: u64) {
@@ -1529,7 +1569,7 @@ mod http_range {
     }
 
     const MAX_STREAM_REFRESHES: u8 = 3;
-    const READAHEAD_WORKERS: usize = 2;
+    const READAHEAD_WORKERS: usize = 4;
 
     struct PrefetchJob {
         agent: reqwest::blocking::Client,
@@ -1619,14 +1659,23 @@ mod http_range {
 
     impl HttpRangeSource {
         pub(crate) fn open(video_id: String, cancel: CancelSignal) -> io::Result<Self> {
-            Self::open_youtube(video_id, cancel, false)
+            Self::open_youtube(video_id, cancel, false, true)
+        }
+
+        pub(crate) fn open_no_prefetch(video_id: String, cancel: CancelSignal) -> io::Result<Self> {
+            Self::open_youtube(video_id, cancel, false, false)
         }
 
         pub(crate) fn open_fresh(video_id: String, cancel: CancelSignal) -> io::Result<Self> {
-            Self::open_youtube(video_id, cancel, true)
+            Self::open_youtube(video_id, cancel, true, true)
         }
 
-        fn open_youtube(video_id: String, cancel: CancelSignal, initial_fresh: bool) -> io::Result<Self> {
+        fn open_youtube(
+            video_id: String,
+            cancel: CancelSignal,
+            initial_fresh: bool,
+            enable_prefetch: bool,
+        ) -> io::Result<Self> {
             let agent = stream_http_agent().clone();
             Self::open_inner(
                 agent,
@@ -1638,7 +1687,7 @@ mod http_range {
                     }
                 }),
                 true,
-                true,
+                enable_prefetch,
                 initial_fresh,
                 cancel,
             )
@@ -1687,33 +1736,31 @@ mod http_range {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "untrusted stream host"));
             }
             let mut refreshes = 0u8;
-            let (total, first_chunk) = match Self::fetch_full_range(
-                &agent,
-                &stream,
-                0,
-                (CHUNK_SIZE as u64) - 1,
-                None,
-                &cancel,
-            ) {
-                Ok(ok) => ok,
-                Err(RangeErr::AuthOrExpired(_)) if !initial_fresh => {
-                    // Cached stream URL expired before first chunk; force a fresh resolution once.
-                    stream = resolver(true).map_err(io::Error::other)?;
-                    if enforce_google_url && google_media_url(&stream.url).is_none() {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "untrusted stream host"));
+            let mut io_retries = 0u8;
+            let (total, first_chunk) = loop {
+                match Self::fetch_full_range(
+                    &agent,
+                    &stream,
+                    0,
+                    (CHUNK_SIZE as u64) - 1,
+                    None,
+                    &cancel,
+                ) {
+                    Ok(ok) => break ok,
+                    Err(RangeErr::AuthOrExpired(_)) if !initial_fresh && refreshes == 0 => {
+                        // Cached stream URL expired before first chunk; force a fresh resolution once.
+                        stream = resolver(true).map_err(io::Error::other)?;
+                        if enforce_google_url && google_media_url(&stream.url).is_none() {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "untrusted stream host"));
+                        }
+                        refreshes = 1;
                     }
-                    refreshes = 1;
-                    Self::fetch_full_range(
-                        &agent,
-                        &stream,
-                        0,
-                        (CHUNK_SIZE as u64) - 1,
-                        None,
-                        &cancel,
-                    )
-                    .map_err(RangeErr::into_io)?
+                    Err(RangeErr::Io(_)) if io_retries == 0 && !cancel.is_cancelled() => {
+                        // Stale keep-alive socket reset on first byte: retry once cleanly.
+                        io_retries = 1;
+                    }
+                    Err(e) => return Err(e.into_io()),
                 }
-                Err(e) => return Err(e.into_io()),
             };
 
             let mut cache = VecDeque::with_capacity(MAX_CACHED_CHUNKS);
@@ -1825,10 +1872,10 @@ mod http_range {
                     "invalid Content-Range",
                 ))
             })?;
-            if cr_start != start {
+            if cr_start != start || cr_end > end {
                 return Err(RangeErr::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected Content-Range start",
+                    "unexpected Content-Range bounds",
                 )));
             }
 
@@ -1919,10 +1966,21 @@ mod http_range {
             // Drain any finished read-ahead chunk into cache even if it's for a neighbor index.
             if let Some((pref_idx, rx_mtx)) = self.prefetch.take() {
                 if pref_idx == chunk_idx {
-                    if let Ok(Ok(data)) = rx_mtx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
-                        self.insert_cached_chunk(chunk_idx, data);
-                        self.schedule_prefetch(chunk_idx + 1);
-                        return Ok(&self.cache.back().expect("just pushed").1);
+                    let rx = rx_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if self.cancel.is_cancelled() {
+                            return Err(RangeErr::Cancelled.into_io());
+                        }
+                        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok(Ok(data)) => {
+                                drop(rx);
+                                self.insert_cached_chunk(chunk_idx, data);
+                                self.schedule_prefetch(chunk_idx + 1);
+                                return Ok(&self.cache.back().expect("just pushed").1);
+                            }
+                            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        }
                     }
                 } else {
                     let poll = rx_mtx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
@@ -2548,6 +2606,39 @@ mod http_range {
             }
             let nrmse = (err_sq / sig_sq).sqrt();
             assert!(nrmse < 0.004, "expected clean cubic Hermite resampling, got NRMSE={nrmse:.6}");
+        }
+
+        #[test]
+        fn engine_play_pause_stop_update_atomic_paused_state_synchronously() {
+            let e = crate::audio::Engine::start_silent(
+                crate::audio::AudioSettings { crossfade_ms: 0, eq_enabled: false, eq_gains: [0.0; 6] },
+                || {},
+            );
+            assert!(e.is_paused());
+            e.load(
+                crate::audio::LoadSpec {
+                    id: 1,
+                    source: crate::audio::SourceSpec::Demo { seed: 1, duration_ms: 10_000 },
+                    duration_ms: 10_000,
+                    gain_db: 0.0,
+                    transition: crate::mechanics::Transition::Gapless,
+                },
+                0,
+                false,
+            );
+            // Wait until the deck is loaded so the worker has an active current track.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while e.duration_ms() == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(e.is_paused());
+            e.play();
+            assert!(!e.is_paused(), "play() must clear paused flag optimistically before worker wakeup");
+            e.pause();
+            assert!(e.is_paused(), "pause() must set paused flag optimistically before worker wakeup");
+            e.play();
+            e.stop();
+            assert!(e.is_paused(), "stop() must set paused flag optimistically");
         }
     }
 }

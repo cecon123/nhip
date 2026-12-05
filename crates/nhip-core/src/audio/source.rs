@@ -125,30 +125,7 @@ impl Source for FileSource {
                     buf.copy_to_slice_interleaved(&mut self.scratch);
                     out.reserve((n / channels) * 2);
                     for frame in self.scratch.chunks_exact(channels) {
-                        let (l, r) = match channels {
-                            1 => (frame[0], frame[0]),
-                            2 => (frame[0], frame[1]),
-                            3 => {
-                                // L, R, C -> fold center at -3 dB.
-                                let c = frame[2] * 0.7071;
-                                ((frame[0] + c) * 0.7071, (frame[1] + c) * 0.7071)
-                            }
-                            4 => {
-                                // Quad L, R, Ls, Rs.
-                                ((frame[0] + frame[2] * 0.7071) * 0.7071, (frame[1] + frame[3] * 0.7071) * 0.7071)
-                            }
-                            _ => {
-                                // 5.1 / 7.1 ITU downmix: L, R, C, LFE, Ls, Rs (, Lb, Rb).
-                                let c = frame[2] * 0.7071;
-                                let mut sl = frame[4] * 0.7071;
-                                let mut sr = frame[5] * 0.7071;
-                                if channels >= 8 {
-                                    sl += frame[6] * 0.5;
-                                    sr += frame[7] * 0.5;
-                                }
-                                ((frame[0] + c + sl) * 0.58, (frame[1] + c + sr) * 0.58)
-                            }
-                        };
+                        let (l, r) = downmix_frame_to_stereo(frame);
                         out.push_back(l);
                         out.push_back(r);
                     }
@@ -291,9 +268,54 @@ impl Source for DemoSource {
     }
 }
 
+fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
+    match frame.len() {
+        0 => (0.0, 0.0),
+        1 => (frame[0], frame[0]),
+        2 => (frame[0], frame[1]),
+        3 => {
+            // L, R, C -> fold center at -3 dB.
+            let c = frame[2] * 0.7071;
+            ((frame[0] + c) * 0.7071, (frame[1] + c) * 0.7071)
+        }
+        4 => {
+            // Quad L, R, Ls, Rs.
+            ((frame[0] + frame[2] * 0.7071) * 0.7071, (frame[1] + frame[3] * 0.7071) * 0.7071)
+        }
+        5 => {
+            // 5.0 surround: L, R, C, Ls, Rs (no LFE channel).
+            let c = frame[2] * 0.7071;
+            let sl = frame[3] * 0.7071;
+            let sr = frame[4] * 0.7071;
+            ((frame[0] + c + sl) * 0.58, (frame[1] + c + sr) * 0.58)
+        }
+        n => {
+            // 5.1 / 7.1 ITU downmix: L, R, C, LFE, Ls, Rs (, Lb, Rb).
+            let c = frame[2] * 0.7071;
+            let mut sl = frame[4] * 0.7071;
+            let mut sr = frame[5] * 0.7071;
+            if n >= 8 {
+                sl += frame[6] * 0.5;
+                sr += frame[7] * 0.5;
+            }
+            ((frame[0] + c + sl) * 0.58, (frame[1] + c + sr) * 0.58)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downmix_five_channel_surround_does_not_panic_and_preserves_channels() {
+        // 5.0 surround (L, R, C, Ls, Rs) previously fell through to `_ => frame[5]` and panicked OOB.
+        let (l, r) = downmix_frame_to_stereo(&[0.5, 0.25, 0.4, 0.2, 0.8]);
+        assert!(l.is_finite() && r.is_finite());
+        assert!(r > l, "stronger Rs (0.8) should outweigh Ls (0.2) even with L>R: l={l}, r={r}");
+        let (l7, r7) = downmix_frame_to_stereo(&[0.5, 0.5, 0.0, 0.0, 0.2, 0.2, 0.4, 0.0]);
+        assert!(l7 > r7, "7.1 Lb channel should contribute to left mix: l={l7}, r={r7}");
+    }
 
     #[test]
     fn demo_song_has_sound_and_ends() {
