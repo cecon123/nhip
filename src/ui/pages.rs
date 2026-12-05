@@ -1202,7 +1202,21 @@ fn artist(app: &mut App, ui: &mut Ui, name: &str) {
         }
     }
     let Some(a) = app.lib.artist(name).cloned() else {
-        draw_entity_skeleton(ui, true);
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(app.t(
+                    "Không thể tải thông tin nghệ sĩ. Kiểm tra kết nối mạng và thử lại.",
+                    "Could not load artist profile. Check your connection and try again.",
+                ))
+                .font(body(14.0))
+                .color(SUBTLE),
+            );
+            ui.add_space(12.0);
+            if outline_button(ui, app.t("Quay lại", "Go back")).clicked() {
+                app.actions.push(Action::Back);
+            }
+        });
         return;
     };
     let listeners_str = if app.lib.demo {
@@ -1676,7 +1690,9 @@ fn draw_artist_about_modal(
     let mut top = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(full).id_salt("artist-about"));
     top.set_clip_rect(full);
     top.painter().rect_filled(full, 0.0, Color32::from_black_alpha(165));
-    if top.interact(full, top.scope_id().with("scrim"), Sense::click()).clicked() {
+    if top.interact(full, top.scope_id().with("scrim"), Sense::click()).clicked()
+        || top.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         *open = false;
     }
     let mw = 540.0f32.min(full.width() - 40.0);
@@ -2049,7 +2065,12 @@ fn list_page(app: &mut App, ui: &mut Ui, hero: Hero, ids: Vec<TrackId>, added: O
         };
         let header_rect = Rect::from_min_size(Pos2::new(origin.x, header_y), Vec2::new(w, header_h));
         if header_stuck {
-            ui.painter().rect_filled(header_rect, 0.0, PANEL);
+            let hdr_fill = if app.data.settings.surface_style == crate::library::SurfaceStyle::Standard {
+                PANEL
+            } else {
+                Color32::from_rgba_unmultiplied(18, 18, 18, 224)
+            };
+            ui.painter().rect_filled(header_rect, 0.0, hdr_fill);
             ui.painter().hline(header_rect.x_range(), header_rect.bottom(), Stroke::new(1.0, HAIRLINE));
         }
         table_header(app, ui, header_rect, &cols, opts.show_added, opts.album_key.is_some());
@@ -2105,7 +2126,7 @@ pub(super) fn draw_sticky_mini_topbar(
     context: &ContextRef,
     tracks: &[TrackId],
     side: f32,
-) {
+) -> bool {
     let alpha = (fade * 255.0).round() as u8;
     let bg = darken(hero_color, 0.55);
     ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha));
@@ -2115,7 +2136,8 @@ pub(super) fn draw_sticky_mini_topbar(
     let play = Rect::from_center_size(Pos2::new(rect.left() + side + 20.0, cy), Vec2::splat(40.0));
     let playing = app.context_is_playing(context);
     let (icon, tip) = if playing { (Icon::Pause, app.t("Tạm dừng", "Pause")) } else { (Icon::Play, app.t("Phát", "Play")) };
-    if round_button(ui, play, "mini-topbar-play", icon, ACCENT, Color32::BLACK, tip).clicked() && !tracks.is_empty() {
+    let clicked = round_button(ui, play, "mini-topbar-play", icon, ACCENT, Color32::BLACK, tip).clicked();
+    if clicked && !tracks.is_empty() {
         if app.player.context_ref == *context && app.player.current.is_some() {
             app.actions.push(Action::TogglePlay);
         } else {
@@ -2130,6 +2152,7 @@ pub(super) fn draw_sticky_mini_topbar(
     let tx = play.right() + 14.0;
     let room = (rect.right() - tx - side).max(40.0);
     text(ui.painter(), Pos2::new(tx, cy), title, bold(20.0), TEXT.linear_multiply(fade), room, Align2::LEFT_CENTER);
+    clicked
 }
 
 fn draw_hero(app: &mut App, ui: &mut Ui, r: Rect, hero: &Hero, side: f32) {
@@ -2209,25 +2232,60 @@ fn draw_hero(app: &mut App, ui: &mut Ui, r: Rect, hero: &Hero, side: f32) {
 }
 
 pub(super) fn paint_fitted_hero_title(p: &Painter, pos: Pos2, title: &str, max_w: f32, max_h: f32) {
-    // Spotify Encore `headlineLarge` -> `titleMedium` adaptive fitting (up to 96px Extrabold for short titles like "Gieo").
-    for sz in [96.0_f32, 84.0, 72.0, 62.0, 52.0, 46.0] {
+    // Cache chosen `(font_size, multiline, max_rows)` so we never probe 12 font sizes into epaint's
+    // 2048x2048 font atlas every frame (LL-036).
+    let cache_key = (
+        crate::library::fnv(title),
+        (max_w.max(1.0) * 0.5).round() as u32,
+        (max_h.max(1.0) * 0.5).round() as u32,
+    );
+    let cache_id = Id::NULL.with("hero-title-fit-cache");
+    let cached = p
+        .ctx()
+        .data(|d| d.get_temp::<((u64, u32, u32), (f32, bool, usize))>(cache_id))
+        .filter(|(k, _)| *k == cache_key)
+        .map(|(_, v)| v);
+
+    let make_job = |sz: f32, multiline: bool, max_rows: usize| -> LayoutJob {
         let mut job = LayoutJob::single_section(
             title.to_owned(),
             TextFormat {
                 font_id: bold(sz),
-                line_height: Some(sz * 1.03),
+                line_height: Some(sz * if multiline { 1.06 } else { 1.03 }),
                 color: TEXT,
                 ..Default::default()
             },
         );
-        job.wrap = TextWrapping {
-            max_width: f32::INFINITY,
-            max_rows: 1,
-            break_anywhere: false,
-            overflow_character: None,
+        job.wrap = if multiline {
+            TextWrapping {
+                max_width: max_w.max(1.0),
+                max_rows,
+                break_anywhere: false,
+                overflow_character: Some('…'),
+            }
+        } else {
+            TextWrapping {
+                max_width: f32::INFINITY,
+                max_rows: 1,
+                break_anywhere: false,
+                overflow_character: None,
+            }
         };
-        let galley = p.layout_job(job);
+        job
+    };
+
+    if let Some((sz, multiline, max_rows)) = cached {
+        let galley = p.layout_job(make_job(sz, multiline, max_rows));
+        let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+        p.galley(rect.min, galley, TEXT);
+        return;
+    }
+
+    // Spotify Encore `headlineLarge` -> `titleMedium` adaptive fitting (up to 96px Extrabold for short titles like "Gieo").
+    for sz in [96.0_f32, 84.0, 72.0, 62.0, 52.0, 46.0] {
+        let galley = p.layout_job(make_job(sz, false, 1));
         if galley.size().x <= max_w && galley.size().y <= max_h * 1.18 {
+            p.ctx().data_mut(|d| d.insert_temp(cache_id, (cache_key, (sz, false, 1))));
             let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
             p.galley(rect.min, galley, TEXT);
             return;
@@ -2235,29 +2293,18 @@ pub(super) fn paint_fitted_hero_title(p: &Painter, pos: Pos2, title: &str, max_w
     }
 
     let mut chosen = None;
+    let mut chosen_spec = (22.0_f32, true, 3usize);
     for sz in [54.0_f32, 44.0, 36.0, 30.0, 26.0, 22.0] {
-        let mut job = LayoutJob::single_section(
-            title.to_owned(),
-            TextFormat {
-                font_id: bold(sz),
-                line_height: Some(sz * 1.06),
-                color: TEXT,
-                ..Default::default()
-            },
-        );
-        job.wrap = TextWrapping {
-            max_width: max_w.max(1.0),
-            max_rows: if sz <= 30.0 { 3 } else { 2 },
-            break_anywhere: false,
-            overflow_character: Some('…'),
-        };
-        let galley = p.layout_job(job);
+        let max_rows = if sz <= 30.0 { 3 } else { 2 };
+        let galley = p.layout_job(make_job(sz, true, max_rows));
         let fits_h = galley.size().y <= max_h * 1.14;
         chosen = Some(galley);
+        chosen_spec = (sz, true, max_rows);
         if fits_h {
             break;
         }
     }
+    p.ctx().data_mut(|d| d.insert_temp(cache_id, (cache_key, chosen_spec)));
     if let Some(galley) = chosen {
         let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
         p.galley(rect.min, galley, TEXT);
@@ -2762,11 +2809,13 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, i: usize, id: TrackId, added: 
         });
     }
     track_menu(app, &resp, id, opts.playlist, i, ids);
-    if hovered {
+    let dots_popup_id = track_popup_id(ui, ("row-dots", i, id));
+    let dots_open = egui::Popup::is_id_open(ui.ctx(), dots_popup_id);
+    if hovered || dots_open {
         let dots = Rect::from_center_size(Pos2::new(right - 14.0, y), Vec2::splat(24.0));
         let tip = app.t("Tùy chọn khác", "More options");
         let d = icon_button(ui, dots, ("row-dots", i, id), Icon::Dots, TEXT, tip);
-        track_popup(app, &d, id, opts.playlist, i, ids);
+        track_popup_with_id(app, &d, dots_popup_id, id, opts.playlist, i, ids);
     }
 }
 
@@ -2842,7 +2891,9 @@ pub fn equalizer_glyph(ui: &Ui, rect: Rect, time: f64) {
         let bar = Rect::from_min_max(Pos2::new(x, rect.center().y + 7.0 - h), Pos2::new(x + 3.0, rect.center().y + 7.0));
         ui.painter().rect_filled(bar, 0.0, ACCENT);
     }
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+    if !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+    }
 }
 
 pub(super) fn wrapped_text(
@@ -2884,9 +2935,23 @@ pub fn track_menu(app: &mut App, resp: &egui::Response, id: TrackId, playlist: O
     app.actions.extend(out);
 }
 
-fn track_popup(app: &mut App, resp: &egui::Response, id: TrackId, playlist: Option<u64>, index: usize, ids: &[TrackId]) {
+pub(super) fn track_popup_id(ui: &Ui, salt: impl std::hash::Hash + std::fmt::Debug) -> Id {
+    ui.scope_id().with(salt).with("track-popup")
+}
+
+pub(super) fn track_popup_with_id(
+    app: &mut App,
+    resp: &egui::Response,
+    popup_id: Id,
+    id: TrackId,
+    playlist: Option<u64>,
+    index: usize,
+    ids: &[TrackId],
+) {
     let mut out = Vec::new();
-    egui::Popup::menu(resp).show(|ui| menu_contents(app, ui, id, playlist, index, ids, &mut out));
+    egui::Popup::menu(resp)
+        .id(popup_id)
+        .show(|ui| menu_contents(app, ui, id, playlist, index, ids, &mut out));
     app.actions.extend(out);
 }
 
@@ -2903,6 +2968,10 @@ fn menu_contents(app: &App, ui: &mut Ui, id: TrackId, playlist: Option<u64>, ind
     };
     if ui.button(like_label).clicked() {
         out.push(Action::ToggleLike(id));
+        ui.close();
+    }
+    if ui.button(app.t("Ẩn bài hát này", "Hide this song")).clicked() {
+        out.push(Action::HideTrack(id));
         ui.close();
     }
     ui.menu_button(app.t("Thêm vào danh sách phát", "Add to playlist"), |ui| {
@@ -2944,14 +3013,13 @@ fn menu_contents(app: &App, ui: &mut Ui, id: TrackId, playlist: Option<u64>, ind
                 crate::ytm::open_browser(&crate::ytm::ItemId::Song(video_id.into()));
                 ui.close();
             }
-            return;
         }
-        if ui.button(app.t("Đến nghệ sĩ", "Go to artist")).clicked() {
+        if !t.artist.trim().is_empty() && ui.button(app.t("Đến nghệ sĩ", "Go to artist")).clicked() {
             let name = split_artists(&t.artist).into_iter().next().unwrap_or_default();
             out.push(Action::Navigate(Route::Artist(name)));
             ui.close();
         }
-        if ui.button(app.t("Đến album", "Go to album")).clicked() {
+        if !t.album.trim().is_empty() && ui.button(app.t("Đến album", "Go to album")).clicked() {
             out.push(Action::Navigate(Route::Album(t.album_key())));
             ui.close();
         }

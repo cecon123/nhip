@@ -271,10 +271,6 @@ pub struct BarResult {
     pub released: bool,
 }
 
-pub fn bar(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, value: f32) -> BarResult {
-    spotify_scrubber(ui, rect, id, value, None)
-}
-
 /// Spotify-style 4px progress/volume scrubber with hover green (`#1db954`), 12x12 white knob, and
 /// optional `#2a2a2a` floating timestamp tooltip when `duration_ms` is `Some`.
 pub fn spotify_scrubber(
@@ -386,18 +382,20 @@ fn scrubber_key_value(value: f32, duration_ms: Option<u64>, key: egui::Key) -> f
 }
 
 /// Renders single-line text clipped to `rect`, ping-pong scrolling at 12 px/s with 1500 ms pauses
-/// at both ends whenever the text exceeds `rect.width()`.
-pub fn marquee_text(
+/// at both ends whenever the text exceeds `rect.width()` and `animate` is true (pausing cleanly
+/// when playback is idle so the app sleeps at 0 Hz per LL-040).
+pub fn marquee_text_if(
     ui: &mut Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     s: &str,
     font: FontId,
     color: Color32,
+    animate: bool,
 ) {
     let galley = ui.painter().layout_no_wrap(s.to_owned(), font, color);
     let overflow = (galley.size().x - rect.width()).max(0.0);
-    let offset = if overflow > 0.5 {
+    let offset = if overflow > 0.5 && animate {
         let now = ui.ctx().input(|i| i.time);
         let state_id = ui.scope_id().with(id).with("marquee");
         let start_t = ui.ctx().data_mut(|d| {
@@ -591,11 +589,6 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     ui.painter().circle_filled(Pos2::new(x, rect.center().y), 9.0, thumb);
     focus_ring(ui, &resp, 12.0);
     resp.changed()
-}
-
-/// A toggle switch; returns true when flipped.
-pub fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
-    toggle_switch(ui, on)
 }
 
 /// Hairline outline in the style of the original's secondary buttons.

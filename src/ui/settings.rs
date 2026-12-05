@@ -107,11 +107,16 @@ fn spotify_select<T: PartialEq + Copy + 'static>(
     let mut changed = false;
     if enabled {
         let popup_id = ui.make_persistent_id(id);
-        let max_label_w = items
-            .iter()
-            .map(|(_, label)| text_width(ui, label, body(13.0)))
-            .fold(0.0_f32, f32::max);
-        let inner_w = (max_label_w + 38.0).clamp((width - 6.0).max(140.0), 232.0);
+        let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let inner_w = if is_open || resp.clicked() {
+            let max_label_w = items
+                .iter()
+                .map(|(_, label)| text_width(ui, label, body(13.0)))
+                .fold(0.0_f32, f32::max);
+            (max_label_w + 38.0).clamp((width - 6.0).max(140.0), 232.0)
+        } else {
+            (width - 6.0).max(140.0)
+        };
         // NOTE: `Popup::from_toggle_button_response` toggles `popup_id` internally on `resp.clicked()`.
         // Never call `Popup::toggle_id` manually here or clicks double-toggle open->closed on the same frame!
         egui::Popup::from_toggle_button_response(&resp)
@@ -382,16 +387,25 @@ fn content(app: &mut App, ui: &mut Ui, col_w: f32) {
                         changed = true;
                     }
                     ui.add_space(8.0);
-                    let mut selected = s.eq_preset.min(EQ_PRESETS.len() - 1);
+                    let mut selected = s.eq_preset.min(EQ_PRESETS.len());
+                    let cur_label = if selected < EQ_PRESETS.len() {
+                        preset_name(selected)
+                    } else {
+                        t("Tùy chỉnh", "Custom")
+                    };
                     let items: Vec<(usize, &str)> = (0..EQ_PRESETS.len()).map(|i| (i, preset_name(i))).collect();
-                    if spotify_select(ui, "settings-eq-preset", preset_name(selected), 170.0, &items, &mut selected) {
+                    if spotify_select(ui, "settings-eq-preset", cur_label, 170.0, &items, &mut selected) {
                         s.eq_preset = selected;
                         s.eq_gains = EQ_PRESETS[selected].gains;
                         changed = true;
                     }
                 });
 
-                changed |= draw_equalizer_curve(ui, col_w, &mut s.eq_gains);
+                let curve_changed = draw_equalizer_curve(ui, col_w, &mut s.eq_gains);
+                if curve_changed {
+                    s.eq_preset = EQ_PRESETS.len();
+                    changed = true;
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 110.0;
@@ -403,6 +417,7 @@ fn content(app: &mut App, ui: &mut Ui, col_w: f32) {
                                 .add(Slider::new(&mut s.eq_gains[i], -EQ_RANGE_DB..=EQ_RANGE_DB).vertical().step_by(0.1).show_value(false))
                                 .changed()
                             {
+                                s.eq_preset = EQ_PRESETS.len();
                                 changed = true;
                             }
                             let (r, _) = ui.allocate_exact_size(Vec2::new(col_band_w, 34.0), Sense::hover());
@@ -433,7 +448,7 @@ fn content(app: &mut App, ui: &mut Ui, col_w: f32) {
         let rt_title = t("Hiển thị thời gian còn lại", "Show remaining track time");
         let rt_desc = t("Hiển thị bộ đếm ngược âm ở góc phải thanh phát nhạc.", "Show negative countdown on the player scrubber.");
 
-        let show_sf = matches_query(&query, sec, sf_title, sf_desc);
+        let show_sf = cfg!(windows) && matches_query(&query, sec, sf_title, sf_desc);
         let show_ct = matches_query(&query, sec, ct_title, ct_desc);
         let show_lm = matches_query(&query, sec, lm_title, lm_desc);
         let show_rm = matches_query(&query, sec, rm_title, rm_desc);
@@ -735,10 +750,13 @@ fn content(app: &mut App, ui: &mut Ui, col_w: f32) {
         let sec = t("Lưu trữ & Cơ sở dữ liệu cục bộ", "Storage & Local Database");
         let st_title = t("Vị trí lưu trữ dữ liệu (Portable / AppData)", "Offline & Portable storage location");
         let path_str = data_dir().display().to_string();
-        let is_portable = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("nhip.portable").is_file()))
-            .unwrap_or(false);
+        static IS_PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_portable = *IS_PORTABLE.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join("nhip.portable").is_file()))
+                .unwrap_or(false)
+        });
         let mode_note = if is_portable {
             t("Đang chạy chế độ di động (nhip.portable)", "Portable mode active (nhip.portable)")
         } else {
@@ -747,7 +765,18 @@ fn content(app: &mut App, ui: &mut Ui, col_w: f32) {
         let st_desc = format!("{mode_note}: {path_str}");
 
         let db_title = t("Trạng thái cơ sở dữ liệu cục bộ", "Local database health");
-        let stats = local_db_stats(&app.lib, &app.data);
+        let stats_cache_id = egui::Id::NULL.with("settings-db-stats-cache");
+        let now_t = ui.ctx().input(|i| i.time);
+        let stats = ui
+            .ctx()
+            .data(|d| d.get_temp::<(f64, crate::library::LocalDbStats)>(stats_cache_id))
+            .filter(|(t_saved, _)| (now_t - *t_saved).abs() < 2.0)
+            .map(|(_, st)| st)
+            .unwrap_or_else(|| {
+                let fresh = local_db_stats(&app.lib, &app.data);
+                ui.ctx().data_mut(|d| d.insert_temp(stats_cache_id, (now_t, fresh.clone())));
+                fresh
+            });
         let total_kb = (stats.user_bytes + stats.library_bytes).div_ceil(1024);
         let bak_note = if stats.has_backup {
             t("có bản dự phòng .bak", ".bak backup ready")

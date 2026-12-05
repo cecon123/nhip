@@ -8,7 +8,7 @@ use eframe::egui::{
 use super::icons::{self, Icon};
 use super::widgets::*;
 use crate::app::{Action, App, ConfirmAction, Route, TopPopover, PLAYLIST_DESCRIPTION_MAX_CHARS};
-use crate::library::{Lang, RecentItem};
+use crate::library::Lang;
 use crate::theme::*;
 
 const ABOUT_OPEN_ID: &str = "nhip_about_modal_open";
@@ -574,14 +574,21 @@ fn edit_playlist_modal(app: &mut App, ui: &mut Ui, full: Rect) {
     top.painter().rect_filled(desc_box, RADIUS_BASE, TAB_ACTIVE);
     let desc_inner = desc_box.shrink2(Vec2::new(10.0, 8.0));
     let mut desc_ui = top.new_child(UiBuilder::new().id_salt("edit-pl-desc").max_rect(desc_inner));
-    let desc_resp = desc_ui.add(
-        TextEdit::multiline(&mut state.description)
-            .frame(egui::Frame::NONE)
-            .font(body_small())
-            .hint_text(RichText::new(t_desc_hint).color(MUTED).font(body_small()))
-            .desired_width(desc_inner.width())
-            .desired_rows(4),
-    );
+    desc_ui.set_clip_rect(desc_inner.intersect(desc_ui.clip_rect()));
+    let desc_resp = egui::ScrollArea::vertical()
+        .id_salt("edit-pl-desc-scroll")
+        .max_height(desc_inner.height())
+        .show(&mut desc_ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut state.description)
+                    .frame(egui::Frame::NONE)
+                    .font(body_small())
+                    .hint_text(RichText::new(t_desc_hint).color(MUTED).font(body_small()))
+                    .desired_width(desc_inner.width())
+                    .desired_rows(4),
+            )
+        })
+        .inner;
     let desc_stroke = if desc_resp.has_focus() {
         Stroke::new(1.5, TEXT)
     } else {
@@ -751,34 +758,6 @@ fn confirm_modal(app: &mut App, ui: &mut Ui, full: Rect) {
                 app.t("Xóa", "Delete"),
             )
         }
-        ConfirmAction::Unpin(item) => {
-            let name = match item {
-                RecentItem::Liked => app.t("Bài hát đã thích", "Liked Songs").to_string(),
-                RecentItem::Playlist(id) => app.data.playlist(*id).map(|p| p.name.clone()).unwrap_or_default(),
-                RecentItem::Album(k) => app.lib.album(k).map(|a| a.title.clone()).unwrap_or_else(|| k.clone()),
-                RecentItem::Artist(n) => n.clone(),
-                RecentItem::FollowedYouTube(id) => id.clone(),
-            };
-            (
-                app.t("Bỏ ghim khỏi Thư viện?", "Unpin from Your Library?"),
-                match app.lang() {
-                    Lang::Vi => format!("Bỏ ghim \"{name}\" khỏi đầu Thư viện."),
-                    Lang::En => format!("Unpin \"{name}\" from the top of Your Library."),
-                },
-                app.t("Bỏ ghim", "Unpin"),
-            )
-        }
-        ConfirmAction::DeleteTtml(id) => {
-            let name = app.track(*id).map(|t| t.title.clone()).unwrap_or_default();
-            (
-                app.t("Xóa tệp lời TTML?", "Remove imported lyrics?"),
-                match app.lang() {
-                    Lang::Vi => format!("Gỡ tệp lời đã nhập cho \"{name}\"."),
-                    Lang::En => format!("Remove the imported TTML lyrics file for \"{name}\"."),
-                },
-                app.t("Xóa", "Remove"),
-            )
-        }
         ConfirmAction::DeleteFolder(id) => {
             let name = app.data.folder(*id).map(|f| f.name.as_str()).unwrap_or("");
             (
@@ -828,7 +807,7 @@ fn confirm_modal(app: &mut App, ui: &mut Ui, full: Rect) {
 
 fn about_modal(app: &mut App, ui: &mut Ui, full: Rect) {
     let (mut top, dismissed) = scrim(ui, full, "about-modal");
-    if dismissed || top.input(|i| i.key_pressed(Key::Escape)) {
+    if dismissed || top.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         top.ctx().data_mut(|d| d.insert_temp(Id::unique(ABOUT_OPEN_ID), false));
         return;
     }
@@ -977,6 +956,7 @@ fn draw_preview_feed_modal(app: &mut App, ui: &mut Ui, full: Rect) {
     let reduced = app.data.settings.prefers_reduced_motion;
 
     // Smooth vertical reel animation towards `idx`.
+    let minimized = top.input(|i| i.viewport().minimized.unwrap_or(false));
     let dt = top.input(|i| i.unstable_dt).clamp(0.001, 0.05);
     let anim = if reduced {
         idx as f32
@@ -987,13 +967,15 @@ fn draw_preview_feed_modal(app: &mut App, ui: &mut Ui, full: Rect) {
             feed_mut.scroll_anim = target;
         } else {
             feed_mut.scroll_anim += diff * (dt * 14.0).clamp(0.10, 0.38);
-            top.ctx().request_repaint();
+            if !minimized {
+                top.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
         feed_mut.scroll_anim
     } else {
         idx as f32
     };
-    if playing && !reduced {
+    if playing && !reduced && !minimized {
         top.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
 
@@ -1401,7 +1383,9 @@ fn draw_preview_feed_modal(app: &mut App, ui: &mut Ui, full: Rect) {
         (Icon::Save, TEXT, app.t("Lưu vào Bài hát đã thích", "Save to Liked Songs"))
     };
     if icon_button_sized(&mut top, like_r, "pf-like", l_ic, l_col, l_tip, 24.0).clicked() {
-        if let Some(tid) = cur_track_id {
+        if let Some(ytm_it) = &cur.ytm_item {
+            app.actions.push(Action::LikeYouTubeSong(ytm_it.clone()));
+        } else if let Some(tid) = cur_track_id {
             app.actions.push(Action::ToggleLike(tid));
         }
     }

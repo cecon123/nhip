@@ -21,7 +21,6 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x1e, 0xd7, 0x60);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x3b, 0xe4, 0x77);
 pub const ACCENT_ALT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
 pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(0x1a, 0xbc, 0x54);
-pub const TRACK_BG: Color32 = Color32::from_rgb(0x4d, 0x4d, 0x4d);
 pub const TRACK_ALPHA: Color32 = Color32::from_rgba_premultiplied(0x4d, 0x4d, 0x4d, 0x4d);
 pub const TINT_BASE: Color32 = Color32::from_rgba_premultiplied(0x1a, 0x1a, 0x1a, 0x1a);
 pub const TINT_HOVER: Color32 = Color32::from_rgba_premultiplied(0x24, 0x24, 0x24, 0x24);
@@ -49,7 +48,6 @@ pub const RADIUS_BASE: f32 = 4.0;
 pub const RADIUS_LARGER: f32 = 6.0;
 pub const RADIUS_CARD: f32 = 8.0;
 pub const RADIUS_MODAL: f32 = 16.0;
-pub const RADIUS_PILL: f32 = 9999.0;
 
 // Verified Spicy Lyrics GlassCard & Now Playing sidebar tokens (`tokens.css`, `NPVLyrics.css`, `default.css`)
 pub const GLASS_CARD_FILL: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // rgba(255,255,255,0.07)
@@ -60,7 +58,6 @@ pub const NPV_SIDE_INSET: f32 = 16.0;
 pub const NPV_SECTION_GAP: f32 = 12.0;
 pub const ROW_H: f32 = 56.0;
 pub const OPACITY_DISABLED: f32 = 0.3;
-pub const OPACITY_ACTIVE: f32 = 0.7;
 pub const HOVER_SCALE: f32 = 1.04;
 
 pub fn hover_white(alpha: u8) -> Color32 {
@@ -108,14 +105,6 @@ pub fn title_large() -> FontId {
     bold(32.0)
 }
 
-pub fn headline_large() -> FontId {
-    bold(48.0)
-}
-
-pub fn pill_radius() -> f32 {
-    RADIUS_PILL
-}
-
 pub fn pill_corner_radius() -> egui::CornerRadius {
     egui::CornerRadius::same(u8::MAX)
 }
@@ -155,10 +144,13 @@ pub fn sync_surface_and_accent(
     accent: crate::library::AccentTheme,
 ) {
     let ac = accent_color(accent);
-    let panel_fill = if surface == crate::library::SurfaceStyle::Standard {
-        PANEL
-    } else {
+    // Native DWM Mica/Acrylic transparency is Windows-only; keep panel fill opaque on Linux/macOS
+    // (while still allowing tests to verify `sync_surface_and_accent` behavior).
+    let translucent = cfg!(any(windows, test)) && surface != crate::library::SurfaceStyle::Standard;
+    let panel_fill = if translucent {
         Color32::TRANSPARENT
+    } else {
+        PANEL
     };
     ctx.global_style_mut(|style| {
         style.visuals.panel_fill = panel_fill;
@@ -186,25 +178,65 @@ pub fn menu_frame(style: &egui::Style) -> egui::Frame {
         .shadow(style.visuals.popup_shadow)
 }
 
-/// Match the installed client's type metrics; system fonts cover remaining scripts.
+/// Match the installed client's type metrics; OS system fonts cover CJK, Korean, and symbols on Windows, macOS, and Linux.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let load = |file: &str| std::fs::read(format!("{dir}\\Fonts\\{file}")).ok();
-
-    let mut add = |name: &str, file: &str| -> bool {
-        if let Some(bytes) = load(file) {
-            fonts.font_data.insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
-            true
-        } else {
-            false
+    let mut fallbacks: Vec<String> = Vec::new();
+    let mut add_first = |name: &str, candidates: &[String]| {
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+                fallbacks.push(name.to_string());
+                return;
+            }
         }
     };
-    let fallbacks: Vec<String> = [("system-ui", "segoeui.ttf"), ("cjk", "msyh.ttc"), ("korean", "malgun.ttf"), ("symbols", "seguisym.ttf")]
-        .iter()
-        .filter(|(n, f)| add(n, f))
-        .map(|(n, _)| n.to_string())
-        .collect();
+
+    #[cfg(target_os = "windows")]
+    {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        add_first("system-ui", &[format!("{dir}\\Fonts\\segoeui.ttf")]);
+        add_first("cjk", &[format!("{dir}\\Fonts\\msyh.ttc")]);
+        add_first("korean", &[format!("{dir}\\Fonts\\malgun.ttf")]);
+        add_first("symbols", &[format!("{dir}\\Fonts\\seguisym.ttf")]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        add_first(
+            "cjk",
+            &[
+                "/System/Library/Fonts/PingFang.ttc".into(),
+                "/System/Library/Fonts/Hiragino Sans GB.ttc".into(),
+                "/System/Library/Fonts/STHeiti Medium.ttc".into(),
+            ],
+        );
+        add_first("korean", &["/System/Library/Fonts/AppleSDGothicNeo.ttc".into()]);
+        add_first("symbols", &["/System/Library/Fonts/Apple Symbols.ttf".into()]);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        add_first(
+            "cjk",
+            &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into(),
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc".into(),
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc".into(),
+                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc".into(),
+            ],
+        );
+        add_first(
+            "symbols",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf".into(),
+                "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf".into(),
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+                "/usr/share/fonts/TTF/DejaVuSans.ttf".into(),
+            ],
+        );
+    }
 
     for (name, bytes) in [
         ("ui", include_bytes!("../assets/fonts/SpotifyMixUI-Regular.ttf").as_slice()),

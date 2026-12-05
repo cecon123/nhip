@@ -65,12 +65,17 @@ pub enum Icon {
     VerifiedBadge,
     LibraryCollapse,
     LibraryExpand,
+    #[allow(dead_code)] // Embedded sprite atlas slots preserved at fixed discriminants.
     CardExpand,
+    #[allow(dead_code)]
     CardCollapse,
     CardToggle,
+    #[allow(dead_code)]
     Dislike,
+    #[allow(dead_code)]
     Explicit,
     Info,
+    #[allow(dead_code)]
     Credits,
     CompactList,
     Fullscreen,
@@ -78,6 +83,7 @@ pub enum Icon {
 }
 
 impl Icon {
+    #[cfg(test)]
     pub const ALL: &'static [Icon] = &[
         Icon::Play,
         Icon::Pause,
@@ -232,6 +238,7 @@ pub enum SpicyIcon {
 }
 
 impl SpicyIcon {
+    #[cfg(test)]
     pub const ALL: &'static [SpicyIcon] = &[
         Self::LyricsPage,
         Self::PiPMode,

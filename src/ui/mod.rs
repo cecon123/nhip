@@ -104,10 +104,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         );
         main_menu(app, ui, &response);
         if app.lyrics_fullscreen.is_none() {
+            resize_edges(ui, full);
             let cap = Rect::from_min_size(Pos2::new(top.right() - 135.0, top.top()), Vec2::new(135.0, 32.0));
             ui.painter().rect_filled(cap, 0.0, Color32::from_black_alpha(110));
             window_buttons(ui, top);
-            resize_edges(ui, full);
         }
         overlays::draw(app, ui, full);
         return;
@@ -153,10 +153,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     top_bar(app, ui, top);
 
     let saved_collapsed = app.data.settings.left_collapsed;
+    let actions_before_sidebar = app.actions.len();
     let panel_opacity = app.data.settings.panel_opacity.clamp(0.10, 0.95);
     app.data.settings.left_collapsed = effective_collapsed;
     panel(ui, left, "library", surface, panel_opacity, |ui| sidebar::draw(app, ui));
     app.data.settings.left_collapsed = saved_collapsed;
+    // When the sidebar was auto-collapsed on a narrow window (`user_collapsed == false`), clicking
+    // "Open Your Library" emits `ToggleLeft`; close the right panel so the sidebar actually expands
+    // instead of flipping `left_collapsed = true` and staying collapsed.
+    if auto_collapsed {
+        for act in &mut app.actions[actions_before_sidebar..] {
+            if matches!(act, Action::ToggleLeft) {
+                *act = Action::CloseRight;
+            }
+        }
+    }
 
     panel(ui, main, "main", surface, panel_opacity, |ui| pages::draw(app, ui));
 
@@ -332,14 +343,16 @@ pub(super) fn resize_edges(ui: &mut Ui, full: Rect) {
     }
     const T: f32 = 5.0;
     let (x0, x1, y0, y1) = (full.left(), full.right(), full.top(), full.bottom());
+    // Carve out the top-right 135x32 caption buttons so `North`/`East`/`NorthEast` never hijack Close `X`.
+    let cap_left = (x1 - 135.0).max(x0);
+    let cap_bot = (y0 + 32.0).min(y1);
     let edges = [
         (Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + T, y1)), D::West, C::ResizeHorizontal),
-        (Rect::from_min_max(Pos2::new(x1 - T, y0), Pos2::new(x1, y1)), D::East, C::ResizeHorizontal),
-        (Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + T)), D::North, C::ResizeVertical),
+        (Rect::from_min_max(Pos2::new(x1 - T, cap_bot), Pos2::new(x1, y1)), D::East, C::ResizeHorizontal),
+        (Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(cap_left, y0 + T)), D::North, C::ResizeVertical),
         (Rect::from_min_max(Pos2::new(x0, y1 - T), Pos2::new(x1, y1)), D::South, C::ResizeVertical),
         (Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + T * 2.0, y0 + T * 2.0)), D::NorthWest, C::ResizeNwSe),
         (Rect::from_min_max(Pos2::new(x1 - T * 2.0, y1 - T * 2.0), Pos2::new(x1, y1)), D::SouthEast, C::ResizeNwSe),
-        (Rect::from_min_max(Pos2::new(x1 - T * 2.0, y0), Pos2::new(x1, y0 + T * 2.0)), D::NorthEast, C::ResizeNeSw),
         (Rect::from_min_max(Pos2::new(x0, y1 - T * 2.0), Pos2::new(x0 + T * 2.0, y1)), D::SouthWest, C::ResizeNeSw),
     ];
     for (i, (rect, direction, cursor)) in edges.into_iter().enumerate() {
@@ -734,8 +747,7 @@ fn resize_right(app: &mut App, ui: &mut Ui, gap: Rect, available: f32) {
     }
     if resp.double_clicked() {
         app.data.settings.right_width = RIGHT_WIDTH;
-        let w = app.data.settings.left_width;
-        app.actions.push(Action::SetLeftWidth(w));
+        app.dirty = true;
         return;
     }
     if resp.dragged() {
@@ -744,8 +756,7 @@ fn resize_right(app: &mut App, ui: &mut Ui, gap: Rect, available: f32) {
         app.data.settings.right_width = w.clamp(RIGHT_MIN, max_r);
     }
     if resp.drag_stopped() {
-        let w = app.data.settings.left_width;
-        app.actions.push(Action::SetLeftWidth(w));
+        app.dirty = true;
     }
 }
 
@@ -1345,7 +1356,7 @@ fn draw_search_dropdown_results(app: &mut App, ui: &mut Ui, q: &str) {
                 } else {
                     (Icon::Save, SUBTLE, app.t("Lưu vào Bài hát đã thích", "Save to Liked Songs"))
                 };
-                if icon_button_sized(ui, save_r, ("dd-ytm-save", &item.title, &item.by), s_ic, s_col, s_tip, 17.0).clicked() {
+                if icon_button_sized(ui, save_r, ("dd-ytm-save", &item.id), s_ic, s_col, s_tip, 17.0).clicked() {
                     sub_clicked = true;
                     app.actions.push(Action::LikeYouTubeSong(item.clone()));
                 }
@@ -1404,8 +1415,11 @@ fn draw_search_dropdown_results(app: &mut App, ui: &mut Ui, q: &str) {
             }
 
             let liked = app.data.is_liked(track.id);
-            let show_trailing = row_hovered || liked;
-            let right_pad = if row_hovered { 74.0 } else if liked { 44.0 } else { 10.0 };
+            let dots_popup_id = pages::track_popup_id(ui, ("dd-dots", track.id));
+            let dots_open = egui::Popup::is_id_open(ui.ctx(), dots_popup_id);
+            let show_dots = row_hovered || dots_open;
+            let show_trailing = show_dots || liked;
+            let right_pad = if show_dots { 74.0 } else if liked { 44.0 } else { 10.0 };
             let tx = art_r.right() + 10.0;
             let tw = (rect.right() - tx - right_pad).max(20.0);
             text(
@@ -1421,7 +1435,7 @@ fn draw_search_dropdown_results(app: &mut App, ui: &mut Ui, q: &str) {
 
             let mut clicked_sub = false;
             if show_trailing {
-                let like_x = if row_hovered { rect.right() - 50.0 } else { rect.right() - 22.0 };
+                let like_x = if show_dots { rect.right() - 50.0 } else { rect.right() - 22.0 };
                 let like_r = Rect::from_center_size(Pos2::new(like_x, rect.center().y), Vec2::splat(26.0));
                 let (like_icon, like_col, like_tip) = if liked {
                     (Icon::Saved, ACCENT, app.t("Xóa khỏi Bài hát đã thích", "Remove from Liked Songs"))
@@ -1434,18 +1448,18 @@ fn draw_search_dropdown_results(app: &mut App, ui: &mut Ui, q: &str) {
                     clicked_sub = true;
                 }
             }
-            if row_hovered {
+            if show_dots {
                 let dots_r = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), Vec2::splat(26.0));
                 let dots_resp = icon_button_sized(
                     ui,
                     dots_r,
                     ("dd-dots", track.id),
                     Icon::Dots,
-                    SUBTLE,
+                    if dots_open { TEXT } else { SUBTLE },
                     app.t("Tùy chọn khác", "More options"),
                     16.0,
                 );
-                pages::track_menu(app, &dots_resp, track.id, None, idx, &match_ids);
+                pages::track_popup_with_id(app, &dots_resp, dots_popup_id, track.id, None, idx, &match_ids);
                 if dots_resp.clicked() {
                     clicked_sub = true;
                 }

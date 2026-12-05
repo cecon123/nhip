@@ -4,12 +4,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use lofty::prelude::*;
 
 const SIZE: u32 = 544;
 const ART_WORKERS: usize = 4;
+const MAX_TEXTURES: usize = 192;
+const MAX_BACKDROPS: usize = 32;
+const MAX_COLORS: usize = 384;
+const MAX_PLACEHOLDERS: usize = 96;
+const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub use crate::library::cover_key;
 
@@ -20,8 +26,14 @@ struct Decoded {
     colors: Option<[Color32; 4]>,
 }
 
+struct ArtJob {
+    key: String,
+    path: String,
+    need_backdrop: bool,
+}
+
 struct JobQueue {
-    items: Mutex<(VecDeque<(String, String)>, bool)>,
+    items: Mutex<(VecDeque<ArtJob>, bool)>,
     wake: Condvar,
 }
 
@@ -33,9 +45,11 @@ impl JobQueue {
         }
     }
 
-    fn push(&self, job: (String, String), urgent: bool) {
+    fn push(&self, job: ArtJob, urgent: bool) {
         if let Ok(mut guard) = self.items.lock() {
             if urgent {
+                // Promote any already-queued job for the same key to the front.
+                guard.0.retain(|existing| existing.key != job.key);
                 guard.0.push_front(job);
             } else {
                 guard.0.push_back(job);
@@ -44,7 +58,7 @@ impl JobQueue {
         }
     }
 
-    fn pop(&self) -> Option<(String, String)> {
+    fn pop(&self) -> Option<ArtJob> {
         let mut guard = self.items.lock().ok()?;
         loop {
             if let Some(job) = guard.0.pop_front() {
@@ -66,12 +80,18 @@ impl JobQueue {
 }
 
 pub struct ArtCache {
-    textures: HashMap<String, TextureHandle>,
-    backdrops: HashMap<String, TextureHandle>,
-    colors: HashMap<String, [Color32; 4]>,
-    placeholders: HashMap<String, TextureHandle>,
-    placeholder_backdrops: HashMap<String, TextureHandle>,
+    tick: u64,
+    textures: HashMap<String, (u64, TextureHandle)>,
+    backdrops: HashMap<String, (u64, TextureHandle)>,
+    colors: HashMap<String, (u64, [Color32; 4])>,
+    placeholders: HashMap<String, (u64, TextureHandle)>,
+    placeholder_backdrops: HashMap<String, (u64, TextureHandle)>,
+    neutral_artist: Option<TextureHandle>,
+    neutral_note: Option<TextureHandle>,
+    neutral_backdrop: Option<TextureHandle>,
     requested: HashSet<String>,
+    backdrop_requested: HashSet<String>,
+    failed_at: HashMap<String, Instant>,
     pending: usize,
     queue: Arc<JobQueue>,
     results: Receiver<Decoded>,
@@ -96,13 +116,24 @@ impl ArtCache {
             let _ = std::thread::Builder::new()
                 .name(format!("art-{i}"))
                 .spawn(move || {
-                    while let Some((key, path)) = q.pop() {
-                        let image = read_cover(&path);
+                    while let Some(job) = q.pop() {
+                        let image = read_cover(&job.path);
                         let (backdrop, colors) = match &image {
-                            Some(img) => (Some(spicy_backdrop_image(img)), Some(cover_colors(img))),
+                            Some(img) => (
+                                job.need_backdrop.then(|| spicy_backdrop_image(img)),
+                                Some(cover_colors(img)),
+                            ),
                             None => (None, None),
                         };
-                        if tx.send(Decoded { key, image, backdrop, colors }).is_err() {
+                        if tx
+                            .send(Decoded {
+                                key: job.key,
+                                image,
+                                backdrop,
+                                colors,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                         ctx.request_repaint();
@@ -110,22 +141,81 @@ impl ArtCache {
                 });
         }
         Self {
+            tick: 0,
             textures: HashMap::new(),
             backdrops: HashMap::new(),
             colors: HashMap::new(),
             placeholders: HashMap::new(),
             placeholder_backdrops: HashMap::new(),
+            neutral_artist: None,
+            neutral_note: None,
+            neutral_backdrop: None,
             requested: HashSet::new(),
+            backdrop_requested: HashSet::new(),
+            failed_at: HashMap::new(),
             pending: 0,
             queue,
             results,
         }
     }
 
-    fn enqueue(&mut self, key: &str, path: &str, urgent: bool) {
-        if self.requested.insert(key.to_string()) {
-            self.queue.push((key.to_string(), path.to_string()), urgent);
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_oldest<V>(map: &mut HashMap<String, (u64, V)>, cap: usize) -> Option<String> {
+        if map.len() < cap {
+            return None;
+        }
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (t, _))| *t)
+            .map(|(k, _)| k.clone())?;
+        map.remove(&oldest);
+        Some(oldest)
+    }
+
+    pub fn invalidate(&mut self, key: &str) {
+        self.textures.remove(key);
+        self.backdrops.remove(key);
+        self.colors.remove(key);
+        self.placeholders.remove(key);
+        self.placeholder_backdrops.remove(key);
+        self.requested.remove(key);
+        self.backdrop_requested.remove(key);
+        self.failed_at.remove(key);
+    }
+
+    fn enqueue(&mut self, key: &str, path: &str, urgent: bool, need_backdrop: bool) {
+        if let Some(failed_t) = self.failed_at.get(key) {
+            if !urgent && failed_t.elapsed() < RETRY_COOLDOWN {
+                return;
+            }
+        }
+        let fresh_cover = self.requested.insert(key.to_string());
+        let fresh_bd = need_backdrop && self.backdrop_requested.insert(key.to_string());
+        if fresh_cover || fresh_bd {
+            self.failed_at.remove(key);
+            self.queue.push(
+                ArtJob {
+                    key: key.to_string(),
+                    path: path.to_string(),
+                    need_backdrop,
+                },
+                urgent,
+            );
             self.pending += 1;
+        } else if urgent {
+            // Re-prioritize an already queued cover ahead of background thumbnails.
+            self.queue.push(
+                ArtJob {
+                    key: key.to_string(),
+                    path: path.to_string(),
+                    need_backdrop,
+                },
+                true,
+            );
         }
     }
 
@@ -137,9 +227,13 @@ impl ArtCache {
             self.pending = self.pending.saturating_sub(1);
             if let Some(img) = d.image {
                 let colors = d.colors.unwrap_or_else(|| cover_colors(&img));
-                let bd_img = d.backdrop.unwrap_or_else(|| spicy_backdrop_image(&img));
-                self.insert_precomputed(ctx, &d.key, img, bd_img, colors);
+                self.insert_precomputed(ctx, &d.key, img, d.backdrop, colors);
                 uploaded += 1;
+            } else {
+                // Allow retry after cooldown instead of blacklisting permanently on transient errors.
+                self.requested.remove(&d.key);
+                self.backdrop_requested.remove(&d.key);
+                self.failed_at.insert(d.key, Instant::now());
             }
         }
         if uploaded == MAX_UPLOADS_PER_FRAME {
@@ -152,20 +246,43 @@ impl ArtCache {
         ctx: &egui::Context,
         key: &str,
         img: ColorImage,
-        bd_img: ColorImage,
+        bd_img: Option<ColorImage>,
         colors: [Color32; 4],
     ) {
-        self.colors.insert(key.to_string(), colors);
-        let bd_tex = ctx.load_texture(format!("backdrop:{key}"), bd_img, TextureOptions::LINEAR);
-        self.backdrops.insert(key.to_string(), bd_tex);
+        let t = self.next_tick();
+        // Reclaim placeholder textures once the real cover arrives (zero permanent VRAM leak).
+        self.placeholders.remove(key);
+        self.failed_at.remove(key);
+
+        if !self.colors.contains_key(key) {
+            Self::evict_oldest(&mut self.colors, MAX_COLORS);
+        }
+        self.colors.insert(key.to_string(), (t, colors));
+
+        if let Some(bd) = bd_img {
+            self.placeholder_backdrops.remove(key);
+            if !self.backdrops.contains_key(key) {
+                if let Some(evicted) = Self::evict_oldest(&mut self.backdrops, MAX_BACKDROPS) {
+                    self.backdrop_requested.remove(&evicted);
+                }
+            }
+            let bd_tex = ctx.load_texture(format!("backdrop:{key}"), bd, TextureOptions::LINEAR);
+            self.backdrops.insert(key.to_string(), (t, bd_tex));
+        }
+
+        if !self.textures.contains_key(key) {
+            if let Some(evicted) = Self::evict_oldest(&mut self.textures, MAX_TEXTURES) {
+                self.requested.remove(&evicted);
+            }
+        }
         let tex = ctx.load_texture(format!("cover:{key}"), img, TextureOptions::LINEAR);
-        self.textures.insert(key.to_string(), tex);
+        self.textures.insert(key.to_string(), (t, tex));
     }
 
     pub fn inject_image(&mut self, ctx: &egui::Context, key: &str, img: ColorImage) {
         let colors = cover_colors(&img);
         let bd_img = spicy_backdrop_image(&img);
-        self.insert_precomputed(ctx, key, img, bd_img, colors);
+        self.insert_precomputed(ctx, key, img, Some(bd_img), colors);
     }
 
     pub fn loading(&self) -> bool {
@@ -178,28 +295,55 @@ impl ArtCache {
             return;
         }
         if let Some(p) = path {
-            self.enqueue(key, p, false);
+            self.enqueue(key, p, false, false);
         }
     }
 
     /// The best picture available for `key` right now. `path` is a file whose tags may hold art.
     pub fn get(&mut self, ctx: &egui::Context, key: &str, path: Option<&str>) -> TextureHandle {
-        if let Some(t) = self.textures.get(key) {
-            return t.clone();
+        if self.textures.contains_key(key) {
+            let t = self.next_tick();
+            let entry = self.textures.get_mut(key).unwrap();
+            entry.0 = t;
+            return entry.1.clone();
         }
         if let Some(p) = path {
-            self.enqueue(key, p, false);
+            self.enqueue(key, p, false, false);
         }
-        if let Some(t) = self.placeholders.get(key) {
-            return t.clone();
+        if let Some(kind) = neutral_placeholder_kind(key) {
+            return self.shared_neutral_placeholder(ctx, kind);
         }
+        if self.placeholders.contains_key(key) {
+            let t = self.next_tick();
+            let entry = self.placeholders.get_mut(key).unwrap();
+            entry.0 = t;
+            return entry.1.clone();
+        }
+        Self::evict_oldest(&mut self.placeholders, MAX_PLACEHOLDERS);
+        let t = self.next_tick();
         let tex = ctx.load_texture(format!("ph:{key}"), placeholder(key), TextureOptions::LINEAR);
-        self.placeholders.insert(key.to_string(), tex.clone());
+        self.placeholders.insert(key.to_string(), (t, tex.clone()));
+        tex
+    }
+
+    fn shared_neutral_placeholder(&mut self, ctx: &egui::Context, is_artist: bool) -> TextureHandle {
+        let slot = if is_artist {
+            &mut self.neutral_artist
+        } else {
+            &mut self.neutral_note
+        };
+        if let Some(tex) = slot.as_ref() {
+            return tex.clone();
+        }
+        let img = placeholder(if is_artist { "ytm-artist:shared" } else { "http:shared" });
+        let name = if is_artist { "ph:neutral-artist" } else { "ph:neutral-note" };
+        let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
+        *slot = Some(tex.clone());
         tex
     }
 
     pub fn lyric_colors(&self, key: &str) -> [Color32; 4] {
-        self.colors.get(key).copied().unwrap_or_else(|| {
+        self.colors.get(key).map(|(_, c)| *c).unwrap_or_else(|| {
             let (a, b) = palette(key);
             let (c, d) = palette(&format!("lyrics:{key}"));
             [a, c, b, d]
@@ -208,24 +352,49 @@ impl ArtCache {
 
     /// Raw blurred album cover; Kawarp and CSS grading run in the GPU paint callback.
     pub fn backdrop_texture(&mut self, ctx: &egui::Context, key: &str, path: Option<&str>) -> TextureHandle {
-        if !self.textures.contains_key(key) {
-            if let Some(p) = path {
-                // Playing track backdrop/cover jumps ahead of queued Home/Search thumbnails.
-                self.enqueue(key, p, true);
-            }
+        if self.backdrops.contains_key(key) {
+            let t = self.next_tick();
+            let entry = self.backdrops.get_mut(key).unwrap();
+            entry.0 = t;
+            return entry.1.clone();
+        }
+        if let Some(p) = path {
+            // Playing track backdrop/cover jumps ahead of queued Home/Search thumbnails.
+            self.enqueue(key, p, true, true);
         }
         let _ = self.get(ctx, key, path);
-        if let Some(t) = self.backdrops.get(key) {
-            return t.clone();
+        if neutral_placeholder_kind(key).is_some() {
+            if let Some(tex) = self.neutral_backdrop.as_ref() {
+                return tex.clone();
+            }
+            let bd_img = spicy_backdrop_image(&placeholder("http:shared"));
+            let tex = ctx.load_texture("ph-bd:neutral", bd_img, TextureOptions::LINEAR);
+            self.neutral_backdrop = Some(tex.clone());
+            return tex;
         }
-        if let Some(t) = self.placeholder_backdrops.get(key) {
-            return t.clone();
+        if self.placeholder_backdrops.contains_key(key) {
+            let t = self.next_tick();
+            let entry = self.placeholder_backdrops.get_mut(key).unwrap();
+            entry.0 = t;
+            return entry.1.clone();
         }
+        Self::evict_oldest(&mut self.placeholder_backdrops, MAX_BACKDROPS);
+        let t = self.next_tick();
         let bd_img = spicy_backdrop_image(&placeholder(key));
         let tex = ctx.load_texture(format!("ph-bd:{key}"), bd_img, TextureOptions::LINEAR);
-        self.placeholder_backdrops.insert(key.to_string(), tex.clone());
+        self.placeholder_backdrops.insert(key.to_string(), (t, tex.clone()));
         tex
     }
+}
+
+fn neutral_placeholder_kind(key: &str) -> Option<bool> {
+    let is_artist = key.starts_with("ytm-artist") || key.starts_with("artist-");
+    let is_neutral = is_artist
+        || key.starts_with("http")
+        || key.starts_with("yt:")
+        || key.starts_with("pl:")
+        || key.starts_with("url:");
+    is_neutral.then_some(is_artist)
 }
 
 /// Precomputes the raw blurred album texture once per cover.
@@ -358,7 +527,8 @@ pub fn strip_letterbox_bars(img: image::DynamicImage) -> image::DynamicImage {
         bot += 1;
     }
     let trim = top.min(bot);
-    let img = if trim * 24 >= h && h > trim * 2 + 32 {
+    let did_trim = trim * 24 >= h && h > trim * 2 + 32;
+    let img = if did_trim {
         img.crop_imm(0, trim, w, h - trim * 2)
     } else {
         img
@@ -366,7 +536,7 @@ pub fn strip_letterbox_bars(img: image::DynamicImage) -> image::DynamicImage {
 
     // Also trim any low-variance solid/gradient margin strips along the 4 edges when the interior is vivid.
     let (w, h) = img.dimensions();
-    let rgba = img.to_rgba8();
+    let rgba = if did_trim { img.to_rgba8() } else { rgba };
     let row_spread = |y: u32, x0: u32, x1: u32| -> u8 {
         let step = ((x1.saturating_sub(x0)) / 32).max(1);
         let (mut min_c, mut max_c) = ([255u8; 3], [0u8; 3]);
@@ -472,19 +642,28 @@ fn read_cover(path: &str) -> Option<ColorImage> {
         return download(path);
     }
     let p = Path::new(path);
-    let tagged = lofty::read_from_path(p).ok();
-    let embedded = tagged.as_ref().and_then(|t| {
-        t.primary_tag()
-            .or_else(|| t.first_tag())
-            .and_then(|tag| tag.pictures().first())
-            .map(|pic| pic.data().to_vec())
-    });
-    let bytes = embedded.or_else(|| {
-        let dir = p.parent()?;
-        ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "album.jpg", "front.jpg"]
-            .iter()
-            .find_map(|n| std::fs::read(dir.join(n)).ok())
-    })?;
+    // Direct image files (e.g., user-selected custom playlist cover) bypass audio tag parsing.
+    let is_direct_image = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"));
+    let bytes = if is_direct_image {
+        std::fs::read(p).ok()?
+    } else {
+        let tagged = lofty::read_from_path(p).ok();
+        let embedded = tagged.as_ref().and_then(|t| {
+            t.primary_tag()
+                .or_else(|| t.first_tag())
+                .and_then(|tag| tag.pictures().first())
+                .map(|pic| pic.data().to_vec())
+        });
+        embedded.or_else(|| {
+            let dir = p.parent()?;
+            ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "album.jpg", "front.jpg"]
+                .iter()
+                .find_map(|n| std::fs::read(dir.join(n)).ok())
+        })?
+    };
     let img = strip_letterbox_bars(image::load_from_memory(&bytes).ok()?)
         .resize_to_fill(SIZE, SIZE, image::imageops::FilterType::CatmullRom)
         .to_rgba8();
@@ -666,5 +845,21 @@ mod tests {
         assert!(note_corner.r() <= 48 && note_corner.g() <= 48 && note_corner.b() <= 48);
         let note_bright = note_img.pixels.iter().map(|c| c.r()).max().unwrap_or(0);
         assert!(note_bright >= 100 && note_bright <= 160, "expected music note glyph, got max={note_bright}");
+    }
+
+    #[test]
+    fn read_cover_loads_custom_png_image_file_directly() {
+        let dir = std::env::temp_dir().join(format!("nhip-art-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("custom_cover.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 48, 96, 255]));
+        img.save(&path).expect("save png");
+
+        let decoded = read_cover(path.to_str().unwrap()).expect("read_cover must load .png directly without lofty");
+        assert!(decoded.size[0] >= 4 && decoded.size[1] >= 4);
+        let p = decoded.pixels[0];
+        assert!(p.r() > 180 && p.g() < 80 && p.b() > 60, "expected pink cover pixel, got {p:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

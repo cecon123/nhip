@@ -77,8 +77,6 @@ pub enum LibraryFilter {
 pub enum ConfirmAction {
     ClearQueue,
     DeletePlaylist(u64),
-    Unpin(RecentItem),
-    DeleteTtml(TrackId),
     DeleteFolder(u64),
 }
 
@@ -177,17 +175,14 @@ pub enum Action {
     ToggleLyricsCardCollapse,
     ToggleLyricsCinema,
     SetTtmlImportMode(TtmlImportMode),
-    ImportLyrics(TrackId),
     ImportLyricsWithMode(TrackId, TtmlImportMode),
     ExportLyrics(TrackId),
     ResetLyrics(TrackId),
     RemoveImportedLyrics(TrackId),
-    RequestDeleteTtml(TrackId),
     ConfirmDeleteTtmlStep(TrackId),
     ToggleLeft,
     ExpandLeft,
     SetLeftWidth(f32),
-    SortLibrary(library::LibrarySort),
     SetLibrarySort(LibrarySortBy),
     SetLibraryView(LibraryViewMode),
     SetLibraryFilter(LibraryFilter),
@@ -201,11 +196,9 @@ pub enum Action {
     SelectRecentSearch(String),
     RemoveRecentSearch(String),
     ClearRecentSearches,
-    ToggleCompactTracklist,
     SetCompactTracklist(bool),
     SetTableSort(TableSort),
     ToggleTableSort(TrackSortColumn),
-    SetEntityFilter(String),
     ClearEntityFilter,
     ToggleNotifications,
     ToggleFriendActivity,
@@ -330,14 +323,21 @@ pub struct App {
     pub(crate) dirty: bool,
     can_save_user: bool,
     last_save: Instant,
+    last_pos_save: Instant,
     library_dirty: bool,
+    pub(crate) ttml_cache_gen: u64,
+    taste_cache: Option<(u64, library::TasteIndex)>,
+    taste_gen: u64,
     persist_tx: Option<mpsc::Sender<PersistJob>>,
+    persist_handle: Option<std::thread::JoinHandle<()>>,
     context: egui::Context,
     #[cfg(windows)]
     hwnd: Option<isize>,
     #[cfg(windows)]
     media: Option<crate::media::Media>,
+    #[cfg(windows)]
     media_track: Option<TrackId>,
+    #[cfg(windows)]
     media_playing: bool,
     pub(crate) screenshot: Option<PathBuf>,
     frame: u64,
@@ -350,9 +350,9 @@ enum PersistJob {
     Library(Vec<Track>),
 }
 
-fn start_persist_worker() -> Option<mpsc::Sender<PersistJob>> {
+fn start_persist_worker() -> Option<(mpsc::Sender<PersistJob>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel::<PersistJob>();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("persist".into())
         .spawn(move || {
             while let Ok(first) = rx.recv() {
@@ -378,7 +378,7 @@ fn start_persist_worker() -> Option<mpsc::Sender<PersistJob>> {
             }
         })
         .ok()?;
-    Some(tx)
+    Some((tx, handle))
 }
 
 fn audio_settings(data: &UserData) -> AudioSettings {
@@ -403,6 +403,15 @@ impl App {
         let cached = if demo_mode { Vec::new() } else { library::load_library_cache() };
         let wake = ctx.clone();
         let engine = Engine::start(audio_settings(&data), move || wake.request_repaint());
+
+        let (persist_tx, persist_handle) = if demo_mode {
+            (None, None)
+        } else {
+            match start_persist_worker() {
+                Some((tx, h)) => (Some(tx), Some(h)),
+                None => (None, None),
+            }
+        };
 
         let mut app = Self {
             lib: Library::new(cached),
@@ -477,14 +486,21 @@ impl App {
             dirty: false,
             can_save_user,
             last_save: Instant::now(),
+            last_pos_save: Instant::now(),
             library_dirty: false,
-            persist_tx: if demo_mode { None } else { start_persist_worker() },
+            ttml_cache_gen: 1,
+            taste_cache: None,
+            taste_gen: 1,
+            persist_tx,
+            persist_handle,
             context: ctx.clone(),
             #[cfg(windows)]
             hwnd: None,
             #[cfg(windows)]
             media: None,
+            #[cfg(windows)]
             media_track: None,
+            #[cfg(windows)]
             media_playing: false,
             screenshot,
             frame: 0,
@@ -1182,12 +1198,25 @@ impl App {
     }
 
     pub fn max_left_width(&self, window_width: f32) -> f32 {
-        if window_width.is_finite() && window_width >= 1024.0 && window_width < 10_000.0 {
+        if window_width.is_finite() && window_width >= 400.0 && window_width < 10_000.0 {
             let right_w = if self.data.settings.show_right { self.data.settings.right_width } else { 0.0 };
-            (window_width - 416.0 - theme::GAP * 3.0 - right_w).max(LEFT_EXPANDED)
+            (window_width - theme::MIN_MAIN_WIDTH - theme::GAP * 3.0 - right_w).max(theme::LEFT_MIN)
         } else {
             theme::LEFT_MAX
         }
+    }
+
+    pub fn bump_taste(&mut self) {
+        self.taste_gen = self.taste_gen.wrapping_add(1).max(1);
+    }
+
+    pub fn taste_index(&mut self) -> &library::TasteIndex {
+        let g = self.taste_gen;
+        let stale = !matches!(self.taste_cache, Some((cg, _)) if cg == g);
+        if stale {
+            self.taste_cache = Some((g, library::TasteIndex::build(&self.lib, &self.data)));
+        }
+        &self.taste_cache.as_ref().unwrap().1
     }
 
     pub fn on_search_input_changed(&mut self) {
@@ -1396,8 +1425,10 @@ impl App {
         self.current_track().is_some_and(|track| Self::can_play_track(&track))
     }
 
-    fn remember_youtube_song(&mut self, item: &crate::ytm::Item) -> Option<TrackId> {
-        let mut track = item.track()?;
+    fn remember_youtube_song_no_reindex(&mut self, item: &crate::ytm::Item) -> (Option<TrackId>, bool) {
+        let Some(mut track) = item.track() else {
+            return (None, false);
+        };
         let id = track.id;
         if let Some(old) = self.track(id) {
             if track.artist.is_empty() {
@@ -1414,16 +1445,23 @@ impl App {
             if (old.title.as_str(), old.artist.as_str(), old.album.as_str(), old.duration_ms, &old.art_url)
                 == (track.title.as_str(), track.artist.as_str(), track.album.as_str(), track.duration_ms, &track.art_url)
             {
-                return Some(id);
+                return (Some(id), false);
             }
             if self.player.current == Some(id) && !self.lyrics_imported {
                 self.lyrics_for = None;
             }
         }
         self.lib.upsert(track);
-        self.lib.reindex();
         self.library_dirty = true;
-        Some(id)
+        (Some(id), true)
+    }
+
+    fn remember_youtube_song(&mut self, item: &crate::ytm::Item) -> Option<TrackId> {
+        let (id, changed) = self.remember_youtube_song_no_reindex(item);
+        if changed {
+            self.lib.reindex();
+        }
+        id
     }
 
     pub fn toast(&mut self, text: String) {
@@ -1452,15 +1490,21 @@ impl App {
                 }
             }
             Action::PlayYouTubeList { name, items, start } => {
-                let mut ids = Vec::new();
+                let mut ids = Vec::with_capacity(items.len());
                 let mut target_idx = None;
+                let mut mutated = false;
                 for (i, it) in items.iter().enumerate() {
-                    if let Some(id) = self.remember_youtube_song(it) {
+                    let (id_opt, changed) = self.remember_youtube_song_no_reindex(it);
+                    mutated |= changed;
+                    if let Some(id) = id_opt {
                         if i == start {
                             target_idx = Some(ids.len());
                         }
                         ids.push(id);
                     }
+                }
+                if mutated {
+                    self.lib.reindex();
                 }
                 if !ids.is_empty() {
                     let chosen_pos = target_idx.unwrap_or(0);
@@ -1511,11 +1555,6 @@ impl App {
                 } else if self.route == Route::Lyrics {
                     self.lyrics_fullscreen = Some(self.context.input(|i| i.viewport().fullscreen.unwrap_or(false)));
                     self.context.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                }
-            }
-            Action::ImportLyrics(id) => {
-                if let Some(track) = self.track(id) {
-                    self.import_lyrics(&track);
                 }
             }
             Action::RemoveImportedLyrics(id) => {
@@ -1641,12 +1680,14 @@ impl App {
             }
             Action::ToggleArtistFollow(artist) => {
                 if !self.data.followed_artists.remove(&artist) { self.data.followed_artists.insert(artist); }
+                self.bump_taste();
                 self.dirty = true;
             }
             Action::ToggleLike(id) => {
                 let liked = self.data.toggle_like(id);
                 self.toast(self.liked_toast(liked));
                 self.refresh_live_context(&ContextRef::Liked);
+                self.bump_taste();
                 self.dirty = true;
             }
             Action::Enqueue(id) => {
@@ -1684,11 +1725,6 @@ impl App {
                     match pending {
                         ConfirmAction::ClearQueue => self.run_action(Action::ClearQueue),
                         ConfirmAction::DeletePlaylist(id) => self.run_action(Action::DeletePlaylist(id)),
-                        ConfirmAction::Unpin(item) => {
-                            self.data.set_pinned(item, false);
-                            self.dirty = true;
-                        }
-                        ConfirmAction::DeleteTtml(id) => self.run_action(Action::RemoveImportedLyrics(id)),
                         ConfirmAction::DeleteFolder(id) => self.run_action(Action::DeleteFolder(id)),
                     }
                 }
@@ -1790,12 +1826,13 @@ impl App {
             }
             Action::PickPlaylistCover(id) => {
                 let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                    .add_filter("Image", &["png", "jpg", "jpeg"])
                     .pick_file()
                 else {
                     return;
                 };
                 let path_str = path.to_string_lossy().into_owned();
+                self.art.invalidate(&format!("pl:{id}"));
                 if let Some(edit) = self.edit_playlist.as_mut().filter(|e| e.id == id) {
                     edit.image = Some(path_str);
                 } else if let Some(p) = self.data.playlist_mut(id) {
@@ -1805,7 +1842,9 @@ impl App {
             }
             Action::ClearPlaylistCover => {
                 if let Some(edit) = self.edit_playlist.as_mut() {
+                    let id = edit.id;
                     edit.image = None;
+                    self.art.invalidate(&format!("pl:{id}"));
                 }
             }
             Action::SaveEditPlaylist => {
@@ -1816,6 +1855,7 @@ impl App {
                         self.edit_playlist = Some(state);
                     } else {
                         let desc: String = state.description.chars().take(PLAYLIST_DESCRIPTION_MAX_CHARS).collect();
+                        self.art.invalidate(&format!("pl:{}", state.id));
                         if let Some(p) = self.data.playlist_mut(state.id) {
                             p.name = trimmed;
                             p.description = desc;
@@ -1937,10 +1977,6 @@ impl App {
                 self.data.settings.left_width = w.clamp(theme::LEFT_MIN, max_w);
                 self.dirty = true;
             }
-            Action::SortLibrary(sort) => {
-                self.data.settings.set_library_sort(sort.into());
-                self.dirty = true;
-            }
             Action::SetLibrarySort(sort) => {
                 self.data.settings.set_library_sort(sort);
                 self.dirty = true;
@@ -2003,10 +2039,6 @@ impl App {
                 self.data.recent_searches.clear();
                 self.dirty = true;
             }
-            Action::ToggleCompactTracklist => {
-                self.data.settings.compact_tracklist = !self.data.settings.compact_tracklist;
-                self.dirty = true;
-            }
             Action::SetCompactTracklist(compact) => {
                 self.data.settings.compact_tracklist = compact;
                 self.dirty = true;
@@ -2024,9 +2056,6 @@ impl App {
                 } else {
                     self.table_sort = TableSort { column, ascending: true };
                 }
-            }
-            Action::SetEntityFilter(query) => {
-                self.entity_filter = query;
             }
             Action::ClearEntityFilter => {
                 self.entity_filter.clear();
@@ -2065,9 +2094,6 @@ impl App {
             }
             Action::ResetLyrics(id) => {
                 self.reset_lyrics(id);
-            }
-            Action::RequestDeleteTtml(id) => {
-                self.confirm = Some(ConfirmAction::DeleteTtml(id));
             }
             Action::ConfirmDeleteTtmlStep(id) => {
                 if self.lyrics_delete_confirm_for == Some(id) {
@@ -2333,8 +2359,10 @@ impl App {
     }
 
     fn rank_and_remember_autoplay(&mut self, items: Vec<crate::ytm::Item>) -> Vec<TrackId> {
+        let taste = library::TasteIndex::build(&self.lib, &self.data);
         let mut scored: Vec<(i32, usize, TrackId)> = Vec::new();
         let mut seen = HashSet::new();
+        let mut mutated = false;
         for (idx, item) in items.into_iter().enumerate() {
             let crate::ytm::ItemId::Song(ref vid) = item.id else { continue };
             let candidate_id = library::fnv(&format!("yt:{vid}"));
@@ -2344,12 +2372,17 @@ impl App {
             {
                 continue;
             }
-            let score = self.data.score_recommendation(&self.lib, candidate_id, &item.by);
-            if let Some(id) = self.remember_youtube_song(&item) {
+            let score = taste.score_recommendation(&self.data, candidate_id, &item.by);
+            let (id_opt, changed) = self.remember_youtube_song_no_reindex(&item);
+            mutated |= changed;
+            if let Some(id) = id_opt {
                 if seen.insert(id) {
                     scored.push((score, idx, id));
                 }
             }
+        }
+        if mutated {
+            self.lib.reindex();
         }
         // Preserve YouTube Music radio relevance while gently boosting taste-matched artists and demoting skipped tracks.
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -2438,7 +2471,10 @@ impl App {
                 } else if self.player.current == Some(id) {
                     self.skip(false);
                 } else if self.player.peek_next() == Some(id) {
-                    let _ = self.player.advance(true);
+                    // Preload error for the upcoming track: never overwrite `player.current` while
+                    // the active song is still playing. Advance past the failed upcoming item and re-sync.
+                    self.player.skip_upcoming(id);
+                    self.sync_next();
                 }
             }
             Event::Duration(id, ms) => {
@@ -2518,7 +2554,11 @@ impl App {
                 }
             }
         }
-        if self.can_save_user && (self.dirty || (!self.lib.demo && self.is_playing())) {
+        let pos_due = !self.lib.demo
+            && self.is_playing()
+            && self.last_pos_save.elapsed() >= Duration::from_secs(30);
+        if self.can_save_user && (self.dirty || pos_due) {
+            self.last_pos_save = Instant::now();
             if let Some(tx) = &self.persist_tx {
                 let snapshot = self.user_save_snapshot();
                 if tx.send(PersistJob::User(snapshot)).is_ok() {
@@ -2547,10 +2587,6 @@ impl App {
 
     fn store_user(&self) -> std::io::Result<()> {
         library::save_user(&self.user_save_snapshot())
-    }
-
-    fn import_lyrics(&mut self, track: &Track) {
-        self.import_lyrics_with_mode(track, self.lyrics_ttml_mode);
     }
 
     fn import_lyrics_with_mode(&mut self, track: &Track, mode: TtmlImportMode) {
@@ -2590,6 +2626,7 @@ impl App {
                 }
                 std::fs::write(&dest, xml.as_bytes())?;
                 self.session_lyrics_overrides.remove(&track_id);
+                self.ttml_cache_gen = self.ttml_cache_gen.wrapping_add(1);
                 if self.player.current == Some(track_id) {
                     self.lyrics_for = Some(track_id);
                     self.lyrics_imported = true;
@@ -2601,6 +2638,7 @@ impl App {
             }
             TtmlImportMode::JustOnce => {
                 self.session_lyrics_overrides.insert(track_id, xml.to_string());
+                self.ttml_cache_gen = self.ttml_cache_gen.wrapping_add(1);
                 if self.player.current == Some(track_id) {
                     self.lyrics_for = Some(track_id);
                     self.lyrics_imported = false;
@@ -2612,6 +2650,17 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Cheap zero-disk-read check for whether `track` has exportable TTML (session override or active imported file).
+    pub fn has_exportable_lyrics(&self, track: &Track) -> bool {
+        if self.session_lyrics_overrides.contains_key(&track.id) {
+            return true;
+        }
+        if self.player.current == Some(track.id) && self.lyrics_for == Some(track.id) {
+            return self.lyrics_imported;
+        }
+        library::imported_lyrics_file(track).is_file()
     }
 
     /// Returns raw TTML XML for `track` if a session override or imported disk file exists.
@@ -2643,6 +2692,7 @@ impl App {
 
     pub fn reset_lyrics(&mut self, track_id: TrackId) {
         self.session_lyrics_overrides.remove(&track_id);
+        self.ttml_cache_gen = self.ttml_cache_gen.wrapping_add(1);
         self.lyrics_delete_confirm_for = None;
         if self.player.current == Some(track_id) {
             self.lyrics_for = None;
@@ -2664,6 +2714,7 @@ impl App {
                 return;
             }
         }
+        self.ttml_cache_gen = self.ttml_cache_gen.wrapping_add(1);
         if self.player.current == Some(track.id) {
             self.lyrics_for = None;
             self.lyrics_imported = false;
@@ -2767,55 +2818,53 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut as S, Modifiers as M};
         const ALT_SHIFT: M = M { alt: true, ctrl: false, shift: true, mac_cmd: false, command: false };
-        const CTRL_SHIFT: M = M { alt: false, ctrl: true, shift: true, mac_cmd: false, command: false };
-        const CTRL_ALT: M = M { alt: true, ctrl: true, shift: false, mac_cmd: false, command: false };
+        const CMD_SHIFT: M = M::COMMAND.plus(M::SHIFT);
+        const CMD_ALT: M = M::COMMAND.plus(M::ALT);
 
         let text_focused = ctx.egui_wants_keyboard_input();
         let press = |ctx: &egui::Context, m: M, k: Key| ctx.input_mut(|i| i.consume_shortcut(&S::new(m, k)));
         let mut out: Vec<Action> = Vec::new();
 
-        if press(ctx, M::CTRL, Key::L) || press(ctx, M::CTRL, Key::K) {
+        if press(ctx, M::COMMAND, Key::L) || press(ctx, M::COMMAND, Key::K) {
             self.focus_search = true;
             self.search_dropdown_open = true;
         }
-        if press(ctx, CTRL_ALT, Key::F) {
+        if press(ctx, CMD_ALT, Key::F) {
             self.data.settings.left_collapsed = false;
             self.lib_search = true;
             self.focus_lib_search = true;
             self.focused_region = FocusRegion::Sidebar;
             self.dirty = true;
         }
-        if press(ctx, M::CTRL, Key::F) {
+        if press(ctx, M::COMMAND, Key::F) {
             self.entity_filter_open = true;
             self.focus_entity_filter = true;
         }
-        if press(ctx, M::CTRL, Key::Slash) {
+        if press(ctx, M::COMMAND, Key::Slash) {
             self.help_open = !self.help_open;
         }
-        if press(ctx, M::CTRL, Key::Comma) {
+        if press(ctx, M::COMMAND, Key::Comma) {
             out.push(Action::Navigate(Route::Settings));
         }
-        if press(ctx, CTRL_SHIFT, Key::N) {
+        if press(ctx, CMD_SHIFT, Key::N) {
             out.push(Action::CreateFolder(None));
         }
-        if press(ctx, M::CTRL, Key::N) {
+        if press(ctx, M::COMMAND, Key::N) {
             out.push(Action::CreatePlaylist(None));
         }
-        if press(ctx, CTRL_ALT, Key::ArrowLeft) {
+        if press(ctx, CMD_ALT, Key::ArrowLeft) {
             out.push(Action::Back);
         }
-        if press(ctx, CTRL_ALT, Key::ArrowRight) {
+        if press(ctx, CMD_ALT, Key::ArrowRight) {
             out.push(Action::Forward);
         }
+        if press(ctx, M::NONE, Key::F11) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
         if ctx.input_mut(|i| i.key_pressed(Key::Escape)) {
-            if self.preview_feed.is_some() {
-                self.preview_feed = None;
-            } else if self.lyrics_fullscreen.is_some() {
-                self.exit_lyrics_fullscreen();
-            } else if self.lyrics_cinema {
-                self.lyrics_cinema = false;
-                self.lyrics_cinema_queue = false;
-            } else if self.confirm.is_some() {
+            // Dismiss topmost modals/popovers BEFORE exiting Lyrics Cinema / Fullscreen underneath.
+            if self.confirm.is_some() {
                 self.confirm = None;
             } else if self.edit_playlist.is_some() {
                 self.edit_playlist = None;
@@ -2827,13 +2876,25 @@ impl App {
                 self.help_open = false;
             } else if self.lyrics_manager_open {
                 self.lyrics_manager_open = false;
+                self.lyrics_delete_confirm_for = None;
+            } else if self.preview_feed.is_some() {
+                self.preview_feed = None;
             } else if self.top_popover.is_some() {
                 self.top_popover = None;
+            } else if self.lyrics_fullscreen.is_some() {
+                self.exit_lyrics_fullscreen();
+            } else if self.lyrics_cinema {
+                self.lyrics_cinema = false;
+                self.lyrics_cinema_queue = false;
             } else if self.search_has_focus || self.search_dropdown_open {
                 if !self.search.is_empty() {
                     self.clear_search();
                 } else {
                     self.search_dropdown_open = false;
+                    self.search_has_focus = false;
+                    if let Some(focused) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(focused));
+                    }
                 }
             } else if self.route == Route::Lyrics {
                 out.push(Action::ToggleLyrics);
@@ -2952,13 +3013,13 @@ impl App {
             if press(ctx, M::NONE, Key::Space) {
                 out.push(Action::TogglePlay);
             }
-            if press(ctx, M::NONE, Key::M) || press(ctx, M::CTRL, Key::M) {
+            if press(ctx, M::NONE, Key::M) || press(ctx, M::COMMAND, Key::M) {
                 out.push(Action::ToggleMute);
             }
-            if press(ctx, M::CTRL, Key::ArrowRight) {
+            if press(ctx, M::COMMAND, Key::ArrowRight) {
                 out.push(Action::Next);
             }
-            if press(ctx, M::CTRL, Key::ArrowLeft) {
+            if press(ctx, M::COMMAND, Key::ArrowLeft) {
                 out.push(Action::Previous);
             }
             if press(ctx, M::SHIFT, Key::ArrowRight) {
@@ -2967,16 +3028,16 @@ impl App {
             if press(ctx, M::SHIFT, Key::ArrowLeft) {
                 out.push(Action::SeekBy(-(SEEK_STEP_MS as i64)));
             }
-            if press(ctx, M::CTRL, Key::ArrowUp) {
+            if press(ctx, M::COMMAND, Key::ArrowUp) {
                 out.push(Action::SetVolume(self.data.settings.volume + volume_key_step(VOLUME_STEPS)));
             }
-            if press(ctx, M::CTRL, Key::ArrowDown) {
+            if press(ctx, M::COMMAND, Key::ArrowDown) {
                 out.push(Action::SetVolume(self.data.settings.volume - volume_key_step(VOLUME_STEPS)));
             }
-            if press(ctx, M::CTRL, Key::S) {
+            if press(ctx, M::COMMAND, Key::S) {
                 out.push(Action::ToggleShuffle);
             }
-            if press(ctx, M::CTRL, Key::R) {
+            if press(ctx, M::COMMAND, Key::R) {
                 out.push(Action::CycleRepeat);
             }
             if press(ctx, M::ALT, Key::ArrowLeft) {
@@ -3079,11 +3140,11 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(windows)]
         if self.screenshot.is_none() && self.data.settings.surface_style != crate::library::SurfaceStyle::Standard {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
+            return [0.0, 0.0, 0.0, 0.0];
         }
+        [0.0, 0.0, 0.0, 1.0]
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -3106,6 +3167,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Drain and join background persist thread before final synchronous flush (zero file race).
+        self.persist_tx.take();
+        if let Some(handle) = self.persist_handle.take() {
+            let _ = handle.join();
+        }
         if self.screenshot.is_none() {
             let cached = !self.library_dirty || library::save_library_cache_pruned(&self.lib, &self.data).is_ok();
             if self.can_save_user && cached {
@@ -3197,14 +3263,21 @@ pub(crate) mod tests {
             dirty: false,
             can_save_user: false,
             last_save: Instant::now(),
+            last_pos_save: Instant::now(),
             library_dirty: false,
+            ttml_cache_gen: 1,
+            taste_cache: None,
+            taste_gen: 1,
             persist_tx: None,
+            persist_handle: None,
             context: ctx,
             #[cfg(windows)]
             hwnd: None,
             #[cfg(windows)]
             media: None,
+            #[cfg(windows)]
             media_track: None,
+            #[cfg(windows)]
             media_playing: false,
             screenshot: Some(PathBuf::from("test")),
             frame: 0,
@@ -3231,6 +3304,8 @@ pub(crate) mod tests {
         } else if let Some(focused_id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(focused_id));
         }
+        let mut modifiers = modifiers;
+        modifiers.command |= modifiers.ctrl || modifiers.mac_cmd;
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1304.0, 724.0)));
         raw.events.push(egui::Event::Key {
@@ -3675,8 +3750,10 @@ pub(crate) mod tests {
         app.handle_engine_event(Event::Duration(tracks[1], 10_000));
         assert_eq!(app.error_streak, 0);
 
-        // Preloaded next track error advances past tracks[2] then Finished moves to tracks[3].
+        // Preloaded next track error advances past tracks[2] WITHOUT overwriting current tracks[1],
+        // then Finished moves cleanly to tracks[3].
         app.handle_engine_event(Event::Error(tracks[2], "next failed".into()));
+        assert_eq!(app.player.current, Some(tracks[1]), "failed preload must never overwrite active track");
         assert_eq!(app.error_streak, 1);
         app.handle_engine_event(Event::Finished);
         assert_eq!(app.player.current, Some(tracks[3]));
@@ -3958,6 +4035,44 @@ pub(crate) mod tests {
         app.dirty = false;
         app.toast = Some(("Saved".into(), Instant::now()));
         assert_eq!(app.next_frame_repaint_wait(), Some(Duration::from_millis(250)));
+        app.engine.stop();
+    }
+
+    #[test]
+    fn escape_closes_topmost_modal_before_cinema_and_max_left_preserves_main() {
+        let mut app = test_app();
+        let ctx = app.context.clone();
+        let tid = app.lib.order[0];
+        app.route = Route::Lyrics;
+        app.lyrics_cinema = true;
+        app.lyrics_manager_open = true;
+        app.lyrics_delete_confirm_for = Some(tid);
+        app.help_open = true;
+
+        // First Escape closes Help modal while keeping TTML manager & Cinema open.
+        press_key(&mut app, &ctx, egui::Modifiers::NONE, egui::Key::Escape, false);
+        assert!(!app.help_open);
+        assert!(app.lyrics_manager_open);
+        assert!(app.lyrics_cinema);
+
+        // Second Escape closes TTML manager + clears pending delete confirm, still keeping Cinema open.
+        press_key(&mut app, &ctx, egui::Modifiers::NONE, egui::Key::Escape, false);
+        assert!(!app.lyrics_manager_open);
+        assert_eq!(app.lyrics_delete_confirm_for, None);
+        assert!(app.lyrics_cinema);
+
+        // Third Escape exits Cinema.
+        press_key(&mut app, &ctx, egui::Modifiers::NONE, egui::Key::Escape, false);
+        assert!(!app.lyrics_cinema);
+
+        // `max_left_width` must preserve at least 416px for Main when the right panel is open.
+        app.data.settings.show_right = true;
+        app.data.settings.right_width = 300.0;
+        let max_l = app.max_left_width(900.0);
+        assert!(
+            900.0 - max_l - 300.0 >= 416.0 || (max_l - theme::LEFT_MIN).abs() < 0.01,
+            "max_left_width={max_l} starved Main viewport on 900px window"
+        );
         app.engine.stop();
     }
 }

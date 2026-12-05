@@ -214,7 +214,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     };
 
     let request = if let Some(id) = &song_id {
-        if browser.related {
+        // `browser.related == false` is the "Recommended" tab; `true` is the "Lyrics" tab.
+        if !browser.related {
             Some(Request::Related(id.clone()))
         } else {
             detail
@@ -575,12 +576,15 @@ fn draw_ytm_home(
         .collect();
 
     let mut followed_artist_names: Vec<String> = app.data.followed_artists.iter().cloned().collect();
-    followed_artist_names.sort_by(|a, b| {
-        app.data
-            .artist_affinity(&app.lib, b)
-            .cmp(&app.data.artist_affinity(&app.lib, a))
-            .then_with(|| fold(a).cmp(&fold(b)))
-    });
+    {
+        let taste = app.taste_index();
+        followed_artist_names.sort_by(|a, b| {
+            taste
+                .artist_affinity(b)
+                .cmp(&taste.artist_affinity(a))
+                .then_with(|| fold(a).cmp(&fold(b)))
+        });
+    }
     let artist_cards: Vec<CardData> = followed_artist_names
         .iter()
         .take(12)
@@ -2240,9 +2244,9 @@ fn draw_ytm_entity(
             ui.add_space(24.0);
         });
 
-        // Sticky Mini-Topbar.
+        // Sticky Mini-Topbar (wired to actually play the YTM entity's songs!).
         if mini_fade > 0.01 {
-            draw_sticky_mini_topbar(
+            let clicked = draw_sticky_mini_topbar(
                 app,
                 ui,
                 Rect::from_min_size(Pos2::new(origin.x, origin.y + scroll_y), Vec2::new(w, mini_h)),
@@ -2253,6 +2257,24 @@ fn draw_ytm_entity(
                 &[],
                 side,
             );
+            if clicked {
+                if is_song {
+                    app.actions.push(Action::SelectYouTubeSong(item.clone()));
+                } else {
+                    let list_songs: Vec<Item> = items_raw
+                        .iter()
+                        .filter(|it| matches!(it.id, ItemId::Song(_)))
+                        .cloned()
+                        .collect();
+                    if !list_songs.is_empty() {
+                        app.actions.push(Action::PlayYouTubeList {
+                            name: title.clone(),
+                            items: list_songs,
+                            start: 0,
+                        });
+                    }
+                }
+            }
         }
 
         // Sticky 36px Column Header for Album / Playlist.
@@ -2260,7 +2282,12 @@ fn draw_ytm_entity(
             let header_y = if header_stuck { origin.y + scroll_y + mini_h } else { origin.y + header_rest_y };
             let header_rect = Rect::from_min_size(Pos2::new(origin.x, header_y), Vec2::new(w, header_h));
             if header_stuck {
-                ui.painter().rect_filled(header_rect, 0.0, PANEL);
+                let hdr_fill = if app.data.settings.surface_style == crate::library::SurfaceStyle::Standard {
+                    PANEL
+                } else {
+                    Color32::from_black_alpha(180)
+                };
+                ui.painter().rect_filled(header_rect, 0.0, hdr_fill);
                 ui.painter().hline(header_rect.x_range(), header_rect.bottom(), Stroke::new(1.0, HAIRLINE));
             }
             table_header(app, ui, header_rect, &cols, false, matches!(item.id, ItemId::Album(_)));
@@ -2282,7 +2309,9 @@ fn draw_ytm_entity(
         let mut top = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(full).id_salt("ytm-about"));
         top.set_clip_rect(full);
         top.painter().rect_filled(full, 0.0, Color32::from_black_alpha(165));
-        if top.interact(full, top.scope_id().with("scrim"), Sense::click()).clicked() {
+        if top.interact(full, top.scope_id().with("scrim"), Sense::click()).clicked()
+            || top.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             about_open = false;
         }
         let modal = Rect::from_center_size(full.center(), Vec2::new(500.0f32.min(full.width() - 40.0), 320.0));
@@ -2462,13 +2491,15 @@ fn draw_ytm_table_row(
     }
 
     resp.context_menu(|ui| item_menu(app, ui, item));
-    if hovered {
+    let dots_popup_id = ui.scope_id().with(("ytm-trow-dots-popup", i));
+    let dots_open = egui::Popup::is_id_open(ui.ctx(), dots_popup_id);
+    if hovered || dots_open {
         let dots_r = Rect::from_center_size(Pos2::new(right - 14.0, y), Vec2::splat(24.0));
         let d = icon_button(ui, dots_r, ("ytm-trow-dots", i), Icon::Dots, TEXT, app.t("Tùy chọn khác", "More options"));
         if d.clicked() {
             sub_clicked = true;
         }
-        egui::Popup::menu(&d).show(|ui| item_menu(app, ui, item));
+        egui::Popup::menu(&d).id(dots_popup_id).show(|ui| item_menu(app, ui, item));
     }
     if (resp.clicked() || resp.double_clicked()) && !sub_clicked {
         if matches!(item.id, ItemId::Song(_)) {
@@ -2634,13 +2665,15 @@ fn draw_song_row(
 
     if !demo_mode {
         row.context_menu(|ui| item_menu(app, ui, item));
-        if hovered {
+        let dots_popup_id = ui.scope_id().with(("srow-dots-popup", i));
+        let dots_open = egui::Popup::is_id_open(ui.ctx(), dots_popup_id);
+        if hovered || dots_open {
             let dots = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
             let btn = icon_button(ui, dots, ("srow-dots", i), Icon::Dots, TEXT, app.t("Tùy chọn khác", "More options"));
             if btn.clicked() {
                 sub_clicked = true;
             }
-            egui::Popup::menu(&btn).show(|ui| item_menu(app, ui, item));
+            egui::Popup::menu(&btn).id(dots_popup_id).show(|ui| item_menu(app, ui, item));
         }
     }
 

@@ -1,6 +1,5 @@
 //! GPU port of @kawarp/core 1.3.1; shader attribution is in backdrop/SOURCE.md.
 
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex, Weak};
 
 use eframe::egui::{self, Color32, Rect, TextureHandle};
@@ -173,7 +172,7 @@ fn build_shape(
     }))
 }
 
-type TargetSlot = (glow::Texture, glow::Framebuffer, [i32; 2], u64);
+type TargetSlot = (glow::Texture, glow::Framebuffer, [i32; 2]);
 
 struct WarpLocs {
     texture: Option<glow::UniformLocation>,
@@ -204,73 +203,59 @@ struct Renderer {
     warp_locs: WarpLocs,
     output_locs: OutputLocs,
     vao: glow::VertexArray,
-    targets: [Option<TargetSlot>; 4],
+    target: Option<TargetSlot>,
     last_warp: Option<(glow::Texture, u32)>,
-    tick: u64,
 }
 
-// Deletion must also run with the owning context current, never from egui's data destructor.
-thread_local! {
-    static RETIRED: RefCell<Vec<Renderer>> = const { RefCell::new(Vec::new()) };
+// Deletion must run with the owning GL context current, never from egui's data destructor
+// (which can drop on a background thread holding an `egui::Context` clone during shutdown).
+// Plain handle struct (no `Drop`) inside a process-global mutex avoids TLS destructor aborts.
+struct RetiredRenderer {
+    gl: Weak<glow::Context>,
+    warp: glow::Program,
+    output: glow::Program,
+    vao: glow::VertexArray,
+    target: Option<TargetSlot>,
 }
+
+static RETIRED: Mutex<Vec<RetiredRenderer>> = Mutex::new(Vec::new());
 
 impl Drop for Renderer {
     fn drop(&mut self) {
         if self.gl.strong_count() > 0 {
-            RETIRED.with(|queue| queue.borrow_mut().push(Self {
-                gl: std::mem::replace(&mut self.gl, Weak::new()),
-                warp: self.warp,
-                output: self.output,
-                warp_locs: WarpLocs { texture: None, time: None, intensity: None },
-                output_locs: OutputLocs {
-                    texture: None,
-                    time: None,
-                    saturation: None,
-                    dithering: None,
-                    scale: None,
-                    alpha: None,
-                    sidebar: None,
-                    frost: None,
-                    tint: None,
-                    uv_rect: None,
-                    radius: None,
-                    header_fade: None,
-                    resolution: None,
-                },
-                vao: self.vao,
-                targets: std::mem::take(&mut self.targets),
-                last_warp: None,
-                tick: 0,
-            }));
+            if let Ok(mut queue) = RETIRED.lock() {
+                queue.push(RetiredRenderer {
+                    gl: std::mem::replace(&mut self.gl, Weak::new()),
+                    warp: self.warp,
+                    output: self.output,
+                    vao: self.vao,
+                    target: self.target.take(),
+                });
+            }
         }
     }
 }
 
 unsafe fn collect_retired(gl: &Arc<glow::Context>) {
-    RETIRED.with(|queue| queue.borrow_mut().retain_mut(|renderer| {
+    let Ok(mut queue) = RETIRED.lock() else { return };
+    queue.retain_mut(|renderer| {
         if Weak::ptr_eq(&renderer.gl, &Arc::downgrade(gl)) {
             // SAFETY: this queue entry belongs to the callback's current context.
             unsafe {
                 gl.delete_program(renderer.warp);
                 gl.delete_program(renderer.output);
                 gl.delete_vertex_array(renderer.vao);
-                for target in &mut renderer.targets {
-                    if let Some((texture, framebuffer, _, _)) = target.take() {
-                        gl.delete_framebuffer(framebuffer);
-                        gl.delete_texture(texture);
-                    }
+                if let Some((texture, framebuffer, _)) = renderer.target.take() {
+                    gl.delete_framebuffer(framebuffer);
+                    gl.delete_texture(texture);
                 }
             }
-            renderer.gl = Weak::new();
-            false
-        } else if renderer.gl.strong_count() == 0 {
-            // Destroying a native context already releases its remaining driver resources.
-            renderer.gl = Weak::new();
             false
         } else {
-            true
+            // Drop stale entries once their GL context has been destroyed.
+            renderer.gl.strong_count() > 0
         }
-    }));
+    });
 }
 
 impl Renderer {
@@ -313,9 +298,8 @@ impl Renderer {
                 warp_locs,
                 output_locs,
                 vao,
-                targets: [None, None, None, None],
+                target: None,
                 last_warp: None,
-                tick: 0,
             })
         }
     }
@@ -341,14 +325,12 @@ impl Renderer {
         // SAFETY: all handles belong to the callback's current context; the outer callback restores state on errors too.
         unsafe {
             gl.active_texture(glow::TEXTURE0);
-            self.tick = self.tick.wrapping_add(1);
-            let tick = self.tick;
             // The input cover bokeh texture is 64x64 low-frequency color clouds, so running the
             // 4-octave simplex warp at 256x256 RGBA8 (instead of full-window RGBA16F) produces
             // identical creamy gradients at 16x-36x lower GPU fill cost AND lets the sidebar
             // backdrop + all GlassCards share ONE cached warp pass per (source, phase).
             let warp_size = [256, 256];
-            let target = &mut self.targets[0];
+            let target = &mut self.target;
             let mut allocated = false;
             if target.as_ref().is_none_or(|target| target.2 != warp_size) {
                 let texture = gl.create_texture()?;
@@ -369,15 +351,13 @@ impl Renderer {
                     gl.delete_texture(texture);
                     return Err("RGBA8 warp framebuffer is incomplete".into());
                 }
-                if let Some((old_texture, old_framebuffer, _, _)) = target.replace((texture, framebuffer, warp_size, tick)) {
+                if let Some((old_texture, old_framebuffer, _)) = target.replace((texture, framebuffer, warp_size)) {
                     gl.delete_framebuffer(old_framebuffer);
                     gl.delete_texture(old_texture);
                 }
                 allocated = true;
-            } else if let Some(entry) = target.as_mut() {
-                entry.3 = tick;
             }
-            let Some((texture, framebuffer, _, _)) = *target else { return Ok(()) };
+            let Some((texture, framebuffer, _)) = *target else { return Ok(()) };
             gl.bind_vertex_array(Some(self.vao));
             let warp_key = (source, phase.to_bits());
             if allocated || self.last_warp != Some(warp_key) {

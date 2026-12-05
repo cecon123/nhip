@@ -218,7 +218,8 @@ fn draw_npv_header(app: &mut App, ui: &mut Ui, panel_rect: Rect, header: Rect) {
                 Icon::Dots,
                 dots_tint,
             );
-            next_dots_open = queue_track_popup(app, &dots_resp, track.id, RowKind::NowPlaying);
+            let npv_dots_popup_id = ui.scope_id().with("npv-dots-popup");
+            next_dots_open = queue_track_popup_with_id(app, &dots_resp, npv_dots_popup_id, track.id, RowKind::NowPlaying);
             controls_left = dots_rect.left();
         }
 
@@ -421,7 +422,8 @@ fn now_playing(app: &mut App, ui: &mut Ui, panel_hovered: bool) {
             let right_reserve = if share_alpha > 0.05 { 96.0 } else { 64.0 };
             let room = (w - right_reserve - NPV_SIDE_INSET).max(60.0);
             let title_rect = Rect::from_min_size(row.min + Vec2::new(NPV_SIDE_INSET, 4.0), Vec2::new(room, 28.0));
-            marquee_text(ui, title_rect, ("npv-title", t.id), &t.title, bold(22.0), TEXT);
+            let animate_npv = app.is_playing() || ui.rect_contains_pointer(title_rect);
+            super::widgets::marquee_text_if(ui, title_rect, ("npv-title", t.id), &t.title, bold(22.0), TEXT, animate_npv);
             let title_click = ui
                 .interact(title_rect, ui.scope_id().with("npv-title-link"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -1024,6 +1026,9 @@ fn queue(app: &mut App, ui: &mut Ui) {
                 clickable_context_heading(app, ui, t_from, &context_name, context_route);
                 for (i, id) in upcoming.iter().enumerate() {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, QUEUE_ROW_H), Sense::hover());
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
                     queue_row(app, ui, r.shrink2(Vec2::new(8.0, 0.0)), *id, ("up", i), RowKind::Upcoming);
                 }
             }
@@ -1097,6 +1102,9 @@ fn history(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             for (index, id) in ids.into_iter().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 queue_row(app, ui, rect.shrink2(Vec2::new(8.0, 0.0)), id, ("history", index), RowKind::History);
             }
         });
@@ -1191,12 +1199,14 @@ fn queue_row(app: &mut App, ui: &mut Ui, r: Rect, id: TrackId, salt: (&str, usiz
         }
     }
 
-    // Hover `...` context menu button (plus right-click menu on the row)
-    if hovered {
+    // Hover `...` context menu button (stays mounted while popup is open so clicks never vanish!)
+    let dots_popup_id = ui.scope_id().with((salt, "dots-popup"));
+    let dots_open = egui::Popup::is_id_open(ui.ctx(), dots_popup_id);
+    if hovered || dots_open {
         let dots = Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::splat(26.0));
         let tip = app.t("Tùy chọn khác", "More options");
         let dots_resp = icon_button(ui, dots, (salt, "dots"), Icon::Dots, TEXT, tip);
-        queue_track_popup(app, &dots_resp, id, kind);
+        queue_track_popup_with_id(app, &dots_resp, dots_popup_id, id, kind);
     }
     queue_track_context_menu(app, &resp, id, kind);
 
@@ -1237,10 +1247,16 @@ fn queue_track_context_menu(app: &mut App, resp: &egui::Response, id: TrackId, k
     app.actions.extend(out);
 }
 
-fn queue_track_popup(app: &mut App, resp: &egui::Response, id: TrackId, kind: RowKind) -> bool {
+fn queue_track_popup_with_id(
+    app: &mut App,
+    resp: &egui::Response,
+    popup_id: Id,
+    id: TrackId,
+    kind: RowKind,
+) -> bool {
     let mut out = Vec::new();
     let mut open = false;
-    egui::Popup::menu(resp).show(|ui| {
+    egui::Popup::menu(resp).id(popup_id).show(|ui| {
         open = true;
         queue_menu_contents(app, ui, id, kind, &mut out);
     });
@@ -1274,6 +1290,10 @@ fn queue_menu_contents(app: &App, ui: &mut Ui, id: TrackId, kind: RowKind, out: 
         out.push(Action::ToggleLike(id));
         ui.close();
     }
+    if ui.button(app.t("Ẩn bài hát này", "Hide this song")).clicked() {
+        out.push(Action::HideTrack(id));
+        ui.close();
+    }
     ui.menu_button(app.t("Thêm vào danh sách phát", "Add to playlist"), |ui| {
         if ui.button(app.t("Danh sách phát mới", "New playlist")).clicked() {
             out.push(Action::CreatePlaylist(Some(id)));
@@ -1294,14 +1314,13 @@ fn queue_menu_contents(app: &App, ui: &mut Ui, id: TrackId, kind: RowKind, out: 
                 crate::ytm::open_browser(&crate::ytm::ItemId::Song(video_id.into()));
                 ui.close();
             }
-            return;
         }
-        if ui.button(app.t("Đến nghệ sĩ", "Go to artist")).clicked() {
+        if !t.artist.trim().is_empty() && ui.button(app.t("Đến nghệ sĩ", "Go to artist")).clicked() {
             let name = split_artists(&t.artist).into_iter().next().unwrap_or_default();
             out.push(Action::Navigate(Route::Artist(name)));
             ui.close();
         }
-        if ui.button(app.t("Đến album", "Go to album")).clicked() {
+        if !t.album.trim().is_empty() && ui.button(app.t("Đến album", "Go to album")).clicked() {
             out.push(Action::Navigate(Route::Album(t.album_key())));
             ui.close();
         }

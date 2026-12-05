@@ -67,11 +67,12 @@ fn now_playing(app: &mut App, ui: &mut Ui, r: Rect) {
     let text_left = c.right() + 16.0;
     let max_text_w = (r.right() - text_left - reserve_right).max(40.0);
 
-    // Title with 12 px/s ping-pong marquee when overflowing + hover underline & full-title tooltip.
+    // Title with 12 px/s ping-pong marquee when overflowing (pauses at 0 Hz when playback is idle, LL-040).
     let title_full_w = text_width(ui, &t.title, body_small());
     let title_w = title_full_w.min(max_text_w);
     let title_rect = Rect::from_min_size(Pos2::new(text_left, r.center().y - 18.0), Vec2::new(title_w, 18.0));
-    marquee_text(ui, title_rect, "np-title-marquee", &t.title, body_small(), TEXT);
+    let animate_title = app.is_playing() || ui.rect_contains_pointer(title_rect);
+    super::widgets::marquee_text_if(ui, title_rect, "np-title-marquee", &t.title, body_small(), TEXT, animate_title);
 
     let mut title_resp = ui
         .interact(title_rect, ui.scope_id().with("np-title"), Sense::click())
@@ -386,6 +387,8 @@ fn extras(app: &mut App, ui: &mut Ui, r: Rect) {
             } else {
                 app.actions.push(Action::ToggleLyricsCinema);
             }
+        } else if is_full {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         } else {
             app.actions.push(Action::ToggleLyricsCinema);
         }

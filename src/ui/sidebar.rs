@@ -31,7 +31,6 @@ enum EntryKind {
     Folder {
         id: u64,
         name: String,
-        count: usize,
     },
 }
 
@@ -208,6 +207,9 @@ fn draw_collapsed(app: &mut App, ui: &mut Ui, rect: Rect) {
             let w = ui.available_width();
             for (idx, entry) in entries.iter().enumerate() {
                 let (row_rect, _) = ui.allocate_exact_size(Vec2::new(w, RAIL_ROW_H), Sense::hover());
+                if !ui.is_rect_visible(row_rect) {
+                    continue;
+                }
                 draw_rail_item(app, ui, row_rect, entry, idx);
             }
             ui.add_space(8.0);
@@ -356,28 +358,24 @@ fn draw_header(app: &mut App, ui: &mut Ui, rect: Rect, can_expand: bool, panel_h
             .folder(folder_id)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| app.t("Thư mục", "Folder").to_string());
-        if app.rename_folder.as_ref().is_some_and(|r| r.id == folder_id) {
-            draw_inline_folder_rename(app, ui, title_rect, folder_id);
-        } else {
-            let name_resp = ui
-                .interact(title_rect, ui.scope_id().with("folder-title"), Sense::click())
-                .on_hover_text(app.t("Nhấn để đổi tên thư mục", "Click to rename folder"));
-            text(
-                ui.painter(),
-                title_rect.left_center(),
-                &folder_name,
-                bold(16.0),
-                if name_resp.hovered() { TEXT } else { Color32::from_rgb(0xf2, 0xf2, 0xf2) },
-                title_rect.width(),
-                Align2::LEFT_CENTER,
-            );
-            if name_resp.clicked() {
-                app.rename_folder = Some(RenameState {
-                    id: folder_id,
-                    name: folder_name,
-                    focus: true,
-                });
-            }
+        let name_resp = ui
+            .interact(title_rect, ui.scope_id().with("folder-title"), Sense::click())
+            .on_hover_text(app.t("Nhấn để đổi tên thư mục", "Click to rename folder"));
+        text(
+            ui.painter(),
+            title_rect.left_center(),
+            &folder_name,
+            bold(16.0),
+            if name_resp.hovered() { TEXT } else { Color32::from_rgb(0xf2, 0xf2, 0xf2) },
+            title_rect.width(),
+            Align2::LEFT_CENTER,
+        );
+        if name_resp.clicked() {
+            app.rename_folder = Some(RenameState {
+                id: folder_id,
+                name: folder_name,
+                focus: true,
+            });
         }
     } else {
         let title_rect = Rect::from_min_max(
@@ -484,8 +482,9 @@ fn show_create_menu(app: &mut App, ui: &Ui, anchor: &Response) {
     let t_fd_sub = app.t("Sắp xếp danh sách phát của bạn", "Organize your playlists");
     let frame = popup_frame(ui.style());
 
-    egui::Popup::menu(anchor).frame(frame).show(|ui| {
+    egui::Popup::menu(anchor).width(258.0).frame(frame).show(|ui| {
         ui.set_min_width(248.0);
+        ui.set_max_width(248.0);
         if create_menu_item(ui, "create-pl", Icon::Plus, t_pl_title, t_pl_sub).clicked() {
             create_playlist = true;
             ui.close();
@@ -511,7 +510,7 @@ fn show_create_menu(app: &mut App, ui: &Ui, anchor: &Response) {
 }
 
 fn create_menu_item(ui: &mut Ui, id: &str, icon: Icon, title: &str, sub: &str) -> Response {
-    let w = ui.available_width().max(232.0);
+    let w = 248.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, RADIUS_BASE, TINT_HOVER);
@@ -989,6 +988,9 @@ fn draw_list_rows(
     let w = ui.available_width();
     for (idx, entry) in entries.iter().enumerate() {
         let (slot, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+        if !ui.is_rect_visible(slot) {
+            continue;
+        }
         let r = Rect::from_min_size(
             Pos2::new(slot.left() + 8.0, slot.top()),
             Vec2::new((w - 16.0).max(40.0), row_h - 2.0),
@@ -1017,12 +1019,6 @@ fn draw_list_row(
     } else if hovered {
         ui.painter().rect_filled(r, RADIUS_LARGER, hover_white(18));
     }
-
-    let is_renaming_folder = matches!(
-        &entry.kind,
-        EntryKind::Folder { id, .. }
-            if app.rename_folder.as_ref().is_some_and(|st| st.id == *id)
-    );
 
     let right_limit = if is_wide {
         r.right() - 188.0
@@ -1059,10 +1055,11 @@ fn draw_list_row(
             let scrim_radius = if is_circle { cover_rect.width() * 0.5 } else { RADIUS_BASE };
             ui.painter()
                 .rect_filled(cover_rect, scrim_radius, Color32::from_black_alpha(135));
-            let play_icon = if live { Icon::Pause } else { Icon::Play };
+            let playing_now = live && app.is_playing();
+            let play_icon = if playing_now { Icon::Pause } else { Icon::Play };
             let p_resp = ui
                 .interact(cover_rect, ui.scope_id().with(("lib-cover-play", idx)), Sense::click())
-                .on_hover_text(if live {
+                .on_hover_text(if playing_now {
                     app.t("Tạm dừng", "Pause")
                 } else {
                     app.t("Phát", "Play")
@@ -1077,17 +1074,6 @@ fn draw_list_row(
         }
         cover_rect.right() + 12.0
     };
-
-    if is_renaming_folder {
-        if let EntryKind::Folder { id, .. } = entry.kind {
-            let edit_rect = Rect::from_min_max(
-                Pos2::new(text_left, r.center().y - 13.0),
-                Pos2::new((right_limit - 6.0).max(text_left + 80.0), r.center().y + 13.0),
-            );
-            draw_inline_folder_rename(app, ui, edit_rect, id);
-            return;
-        }
-    }
 
     let title_color = if live { ACCENT } else { TEXT };
     let text_max_w = (right_limit - text_left).max(20.0);
@@ -1213,6 +1199,9 @@ fn draw_grid(app: &mut App, ui: &mut Ui, entries: &[Entry], compact_grid: bool) 
 
     for (row_idx, chunk) in entries.chunks(cols).enumerate() {
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h + gap), Sense::hover());
+        if !ui.is_rect_visible(row_rect) {
+            continue;
+        }
         for (col_idx, entry) in chunk.iter().enumerate() {
             let idx = row_idx * cols + col_idx;
             let card_rect = Rect::from_min_size(
@@ -1288,21 +1277,6 @@ fn draw_grid_card(
             paint_rail_tooltip(ui, card_rect, entry, live);
         }
     } else {
-        let is_renaming_folder = matches!(
-            &entry.kind,
-            EntryKind::Folder { id, .. }
-                if app.rename_folder.as_ref().is_some_and(|st| st.id == *id)
-        );
-        if is_renaming_folder {
-            if let EntryKind::Folder { id, .. } = entry.kind {
-                let edit_rect = Rect::from_min_size(
-                    Pos2::new(cover_rect.left(), cover_rect.bottom() + 6.0),
-                    Vec2::new(cover_side, 24.0),
-                );
-                draw_inline_folder_rename(app, ui, edit_rect, id);
-                return;
-            }
-        }
         let title_y = cover_rect.bottom() + 14.0;
         let sub_y = cover_rect.bottom() + 32.0;
         let text_max = cover_side - if live { 18.0 } else { 0.0 };
@@ -1345,31 +1319,6 @@ fn draw_grid_card(
     }
 
     handle_entry_interactions(app, ui, &resp, entry, play_resp);
-}
-
-fn draw_inline_folder_rename(app: &mut App, ui: &mut Ui, rect: Rect, folder_id: u64) {
-    let Some(state) = app.rename_folder.as_mut().filter(|r| r.id == folder_id) else {
-        return;
-    };
-    ui.painter().rect_filled(rect, RADIUS_BASE, HOVER);
-    ui.painter().rect_stroke(rect, RADIUS_BASE, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
-    let inner = rect.shrink2(Vec2::new(6.0, 2.0));
-    let mut edit_ui = ui.new_child(UiBuilder::new().id_salt(("folder-rename", folder_id)).max_rect(inner));
-    let resp = edit_ui.add(
-        egui::TextEdit::singleline(&mut state.name)
-            .frame(egui::Frame::NONE)
-            .font(body(13.5))
-            .desired_width(inner.width()),
-    );
-    if state.focus {
-        state.focus = false;
-        resp.request_focus();
-    }
-    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-    if enter || resp.lost_focus() {
-        let name = state.name.clone();
-        app.actions.push(Action::RenameFolder(folder_id, name));
-    }
 }
 
 fn handle_entry_interactions(
@@ -1420,23 +1369,23 @@ fn draw_context_menu(app: &mut App, ui: &Ui, resp: &Response, entry: &Entry) {
     let t_copy_link = app.t("Sao chép liên kết", "Copy link");
     let t_create_pl = app.t("Tạo danh sách phát mới", "Create playlist");
 
-    let folders: Vec<(u64, String)> = app
-        .data
-        .folders
-        .iter()
-        .map(|f| (f.id, f.name.clone()))
-        .collect();
-    let live = is_entry_playing(app, entry);
-    let tracks = match &entry.kind {
-        EntryKind::Item(item) => app.tracks_of(&item.kind).2,
-        EntryKind::Folder { .. } => Vec::new(),
-    };
-
     let _ = ui;
     resp.context_menu(|ui| {
+        // Compute menu data lazily only when this row's context menu is actually open (zero per-frame clones).
+        let folders: Vec<(u64, String)> = app
+            .data
+            .folders
+            .iter()
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let playing_now = is_entry_playing(app, entry) && app.is_playing();
+        let tracks = match &entry.kind {
+            EntryKind::Item(item) => app.tracks_of(&item.kind).2,
+            EntryKind::Folder { .. } => Vec::new(),
+        };
         ui.set_min_width(196.0);
         match &entry.kind {
-            EntryKind::Folder { id, name, .. } => {
+            EntryKind::Folder { id, name } => {
                 let fid = *id;
                 if ui.button(t_create_pl).clicked() {
                     open_and_create_playlist = Some(fid);
@@ -1463,7 +1412,7 @@ fn draw_context_menu(app: &mut App, ui: &Ui, resp: &Response, entry: &Entry) {
             }
             EntryKind::Item(item) => {
                 if entry.is_playable() {
-                    if ui.button(if live { t_pause } else { t_play }).clicked() {
+                    if ui.button(if playing_now { t_pause } else { t_play }).clicked() {
                         app.actions.push(Action::PlayItem(item.kind.clone()));
                         ui.close();
                     }
@@ -1538,7 +1487,7 @@ fn draw_context_menu(app: &mut App, ui: &Ui, resp: &Response, entry: &Entry) {
 
                 ui.separator();
                 if ui.button(t_copy_link).clicked() {
-                    copy_text = Some(entity_link(&item.kind));
+                    copy_text = Some(entity_link(&item.kind, &entry.title));
                     ui.close();
                 }
             }
@@ -1568,20 +1517,17 @@ fn draw_context_menu(app: &mut App, ui: &Ui, resp: &Response, entry: &Entry) {
     }
 }
 
-fn entity_link(kind: &RecentItem) -> String {
+fn entity_link(kind: &RecentItem, title: &str) -> String {
     match kind {
-        RecentItem::Liked => "https://open.spotify.com/collection/tracks".to_string(),
-        RecentItem::Playlist(id) => format!("https://open.spotify.com/playlist/{id:016x}"),
-        RecentItem::Album(key) => format!("https://open.spotify.com/album/{}", url_slug(key)),
-        RecentItem::Artist(name) => format!("https://open.spotify.com/artist/{}", url_slug(name)),
-        RecentItem::FollowedYouTube(id) => format!("https://music.youtube.com/playlist?list={id}"),
+        RecentItem::FollowedYouTube(id) => {
+            if let Some(alb) = id.strip_prefix("album:") {
+                format!("https://music.youtube.com/browse/{alb}")
+            } else {
+                format!("https://music.youtube.com/playlist?list={id}")
+            }
+        }
+        _ => title.to_string(),
     }
-}
-
-fn url_slug(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
 }
 
 fn collect_entries(app: &App) -> Vec<Entry> {
@@ -1636,7 +1582,6 @@ fn collect_entries(app: &App) -> Vec<Entry> {
                 kind: EntryKind::Folder {
                     id: folder.id,
                     name: folder.name.clone(),
-                    count,
                 },
                 title: folder.name.clone(),
                 sub,

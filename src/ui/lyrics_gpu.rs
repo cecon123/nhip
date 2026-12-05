@@ -6,7 +6,6 @@
 //!   3. Run a mathematical 1D vertical Gaussian convolution from FBO B + vertical viewport mask -> screen,
 //!      compositing crisp unblurred foreground glyphs (from FBO A) over the soft Gaussian glow on active lines.
 
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex, Weak};
 
 use eframe::egui::{self, Color32, Pos2, Rect};
@@ -33,6 +32,7 @@ pub struct LyricGpuParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // Uploaded as packed vertex bytes via raw pointer to GLSL attributes 0..=3.
 struct GlyphVertex {
     pos: [f32; 2],
     uv: [f32; 2],
@@ -310,85 +310,69 @@ struct Renderer {
     fbo_b: Option<FboTarget>,
 }
 
-thread_local! {
-    static RETIRED: RefCell<Vec<Renderer>> = const { RefCell::new(Vec::new()) };
+// Plain handle struct (no `Drop`) inside a process-global mutex so dropping `egui::Context`
+// from a background worker thread never triggers a TLS destructor panic or strands GL handles.
+struct RetiredRenderer {
+    gl: Weak<glow::Context>,
+    text_prog: glow::Program,
+    blur_h_prog: glow::Program,
+    comp_prog: glow::Program,
+    text_vao: glow::VertexArray,
+    text_vbo: glow::Buffer,
+    text_ebo: glow::Buffer,
+    quad_vao: glow::VertexArray,
+    fbo_a: Option<FboTarget>,
+    fbo_b: Option<FboTarget>,
 }
+
+static RETIRED: Mutex<Vec<RetiredRenderer>> = Mutex::new(Vec::new());
 
 impl Drop for Renderer {
     fn drop(&mut self) {
         if self.gl.strong_count() > 0 {
-            RETIRED.with(|q| {
-                q.borrow_mut().push(Self {
+            if let Ok(mut q) = RETIRED.lock() {
+                q.push(RetiredRenderer {
                     gl: std::mem::replace(&mut self.gl, Weak::new()),
                     text_prog: self.text_prog,
                     blur_h_prog: self.blur_h_prog,
                     comp_prog: self.comp_prog,
-                    text_locs: TextLocs { atlas: None, rect: None },
-                    blur_h_locs: BlurHLocs {
-                        src: None,
-                        tex_scale: None,
-                        uv_max: None,
-                        step_x: None,
-                        sigma: None,
-                    },
-                    comp_locs: CompLocs {
-                        blur_h: None,
-                        sharp: None,
-                        tex_scale: None,
-                        uv_max: None,
-                        step_y: None,
-                        sigma: None,
-                        mode: None,
-                        opacity: None,
-                        glow_strength: None,
-                        inner_glow: None,
-                        ppp: None,
-                        step_xy: None,
-                        mask: None,
-                        fade: None,
-                    },
                     text_vao: self.text_vao,
                     text_vbo: self.text_vbo,
                     text_ebo: self.text_ebo,
                     quad_vao: self.quad_vao,
                     fbo_a: self.fbo_a.take(),
                     fbo_b: self.fbo_b.take(),
-                })
-            });
+                });
+            }
         }
     }
 }
 
 unsafe fn collect_retired(gl: &Arc<glow::Context>) {
-    RETIRED.with(|q| {
-        q.borrow_mut().retain_mut(|r| {
-            if Weak::ptr_eq(&r.gl, &Arc::downgrade(gl)) {
-                unsafe {
-                    gl.delete_program(r.text_prog);
-                    gl.delete_program(r.blur_h_prog);
-                    gl.delete_program(r.comp_prog);
-                    gl.delete_vertex_array(r.text_vao);
-                    gl.delete_buffer(r.text_vbo);
-                    gl.delete_buffer(r.text_ebo);
-                    gl.delete_vertex_array(r.quad_vao);
-                    if let Some(t) = r.fbo_a.take() {
-                        gl.delete_framebuffer(t.fbo);
-                        gl.delete_texture(t.tex);
-                    }
-                    if let Some(t) = r.fbo_b.take() {
-                        gl.delete_framebuffer(t.fbo);
-                        gl.delete_texture(t.tex);
-                    }
+    let Ok(mut q) = RETIRED.lock() else { return };
+    q.retain_mut(|r| {
+        if Weak::ptr_eq(&r.gl, &Arc::downgrade(gl)) {
+            unsafe {
+                gl.delete_program(r.text_prog);
+                gl.delete_program(r.blur_h_prog);
+                gl.delete_program(r.comp_prog);
+                gl.delete_vertex_array(r.text_vao);
+                gl.delete_buffer(r.text_vbo);
+                gl.delete_buffer(r.text_ebo);
+                gl.delete_vertex_array(r.quad_vao);
+                if let Some(t) = r.fbo_a.take() {
+                    gl.delete_framebuffer(t.fbo);
+                    gl.delete_texture(t.tex);
                 }
-                r.gl = Weak::new();
-                false
-            } else if r.gl.strong_count() == 0 {
-                r.gl = Weak::new();
-                false
-            } else {
-                true
+                if let Some(t) = r.fbo_b.take() {
+                    gl.delete_framebuffer(t.fbo);
+                    gl.delete_texture(t.tex);
+                }
             }
-        });
+            false
+        } else {
+            r.gl.strong_count() > 0
+        }
     });
 }
 
@@ -602,10 +586,48 @@ impl Renderer {
                 }
             };
 
-            let text_vao = gl.create_vertex_array()?;
-            let text_vbo = gl.create_buffer()?;
-            let text_ebo = gl.create_buffer()?;
-            let quad_vao = gl.create_vertex_array()?;
+            let text_vao = match gl.create_vertex_array() {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_program(text_prog);
+                    gl.delete_program(blur_h_prog);
+                    gl.delete_program(comp_prog);
+                    return Err(e);
+                }
+            };
+            let text_vbo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.delete_vertex_array(text_vao);
+                    gl.delete_program(text_prog);
+                    gl.delete_program(blur_h_prog);
+                    gl.delete_program(comp_prog);
+                    return Err(e);
+                }
+            };
+            let text_ebo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.delete_buffer(text_vbo);
+                    gl.delete_vertex_array(text_vao);
+                    gl.delete_program(text_prog);
+                    gl.delete_program(blur_h_prog);
+                    gl.delete_program(comp_prog);
+                    return Err(e);
+                }
+            };
+            let quad_vao = match gl.create_vertex_array() {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_buffer(text_ebo);
+                    gl.delete_buffer(text_vbo);
+                    gl.delete_vertex_array(text_vao);
+                    gl.delete_program(text_prog);
+                    gl.delete_program(blur_h_prog);
+                    gl.delete_program(comp_prog);
+                    return Err(e);
+                }
+            };
 
             gl.bind_vertex_array(Some(text_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(text_vbo));
@@ -759,10 +781,22 @@ impl Renderer {
         // Inactive blurred lines (`sigma >= 1.5px`) are band-limited: running their offscreen
         // Gaussian passes at half resolution cuts fragment + texture work by ~8x with identical output.
         let half_res = !is_active_glow && full_sigma_px >= 1.5 && w_px >= 8 && h_px >= 8;
-        let (fbo_w, fbo_h, sigma_px) = if half_res {
-            (((w_px + 1) / 2).max(1), ((h_px + 1) / 2).max(1), full_sigma_px * 0.5)
+        let clamp_scale_x = w_px as f32 / vp[2].max(1) as f32;
+        let clamp_scale_y = h_px as f32 / vp[3].max(1) as f32;
+        let (fbo_w, fbo_h, sigma_x, sigma_y) = if half_res {
+            (
+                ((w_px + 1) / 2).max(1),
+                ((h_px + 1) / 2).max(1),
+                full_sigma_px * 0.5 * clamp_scale_x,
+                full_sigma_px * 0.5 * clamp_scale_y,
+            )
         } else {
-            (w_px, h_px, full_sigma_px)
+            (
+                w_px,
+                h_px,
+                full_sigma_px * clamp_scale_x,
+                full_sigma_px * clamp_scale_y,
+            )
         };
 
         let (tex_a, fbo_a, size_a) = Self::ensure_fbo(gl, &mut self.fbo_a, fbo_w, fbo_h)?;
@@ -823,7 +857,7 @@ impl Renderer {
 
         // Pass 2: Horizontal 1D Gaussian blur (FBO A -> FBO B). Skip completely when sigma <= 0.15.
         // Unbind `TEXTURE0`/`TEXTURE1` before switching FBO target to avoid any texture-FBO feedback hazard.
-        let need_blur = sigma_px > 0.15;
+        let need_blur = sigma_x > 0.15 || sigma_y > 0.15;
         if need_blur {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -845,7 +879,7 @@ impl Renderer {
             gl.uniform_2_f32(self.blur_h_locs.tex_scale.as_ref(), scale_ax, scale_ay);
             gl.uniform_2_f32(self.blur_h_locs.uv_max.as_ref(), max_ax, max_ay);
             gl.uniform_1_f32(self.blur_h_locs.step_x.as_ref(), 1.0 / size_a[0] as f32);
-            gl.uniform_1_f32(self.blur_h_locs.sigma.as_ref(), sigma_px);
+            gl.uniform_1_f32(self.blur_h_locs.sigma.as_ref(), sigma_x);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
@@ -881,7 +915,7 @@ impl Renderer {
         gl.uniform_2_f32(self.comp_locs.tex_scale.as_ref(), scale_bx, scale_by);
         gl.uniform_2_f32(self.comp_locs.uv_max.as_ref(), max_bx, max_by);
         gl.uniform_1_f32(self.comp_locs.step_y.as_ref(), 1.0 / blur_size[1] as f32);
-        gl.uniform_1_f32(self.comp_locs.sigma.as_ref(), sigma_px);
+        gl.uniform_1_f32(self.comp_locs.sigma.as_ref(), sigma_y);
         gl.uniform_1_i32(self.comp_locs.mode.as_ref(), if is_active_glow { 1 } else { 0 });
         gl.uniform_1_f32(self.comp_locs.opacity.as_ref(), p.opacity);
         gl.uniform_1_f32(self.comp_locs.glow_strength.as_ref(), p.glow_strength);
@@ -956,6 +990,8 @@ struct GlState {
     blend_src_alpha: u32,
     blend_dst_alpha: u32,
     scissor: bool,
+    scissor_box: [i32; 4],
+    color_mask: [bool; 4],
     clear_color: [f32; 4],
 }
 
@@ -963,6 +999,16 @@ impl GlState {
     unsafe fn save(gl: &glow::Context) -> Self {
         let mut viewport = [0; 4];
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        let mut scissor_box = [0; 4];
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+        let mut color_mask_i = [1i32; 4];
+        gl.get_parameter_i32_slice(glow::COLOR_WRITEMASK, &mut color_mask_i);
+        let color_mask = [
+            color_mask_i[0] != 0,
+            color_mask_i[1] != 0,
+            color_mask_i[2] != 0,
+            color_mask_i[3] != 0,
+        ];
         let mut clear_color = [0.0; 4];
         gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
         let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
@@ -986,6 +1032,8 @@ impl GlState {
             blend_src_alpha: gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32,
             blend_dst_alpha: gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32,
             scissor: gl.is_enabled(glow::SCISSOR_TEST),
+            scissor_box,
+            color_mask,
             clear_color,
         }
     }
@@ -998,6 +1046,18 @@ impl GlState {
             self.viewport[1],
             self.viewport[2],
             self.viewport[3],
+        );
+        gl.scissor(
+            self.scissor_box[0],
+            self.scissor_box[1],
+            self.scissor_box[2],
+            self.scissor_box[3],
+        );
+        gl.color_mask(
+            self.color_mask[0],
+            self.color_mask[1],
+            self.color_mask[2],
+            self.color_mask[3],
         );
         gl.clear_color(
             self.clear_color[0],

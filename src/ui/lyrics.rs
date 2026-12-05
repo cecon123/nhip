@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use super::icons::{self, Icon, SpicyIcon};
 use super::widgets::{
-    cover, cover_shadow, icon_button_sized, marquee_text, mmss, skeleton_glass_rect, text,
+    cover, cover_shadow, icon_button_sized, marquee_text_if, mmss, skeleton_glass_rect, text,
     text_width, GlassCard,
 };
 use crate::app::{Action, App, Route, TtmlImportMode};
@@ -237,8 +237,15 @@ impl BackdropState {
 
 #[derive(Clone)]
 struct SavedTtmlCache {
-    refreshed_at: f64,
+    gen: u64,
+    track_count: usize,
     tracks: Vec<TrackId>,
+}
+
+#[derive(Clone)]
+struct CachedLyricsTimeline {
+    key: (Option<TrackId>, bool, Option<u64>, usize, Option<(Option<u64>, usize)>, Option<(Option<u64>, usize)>, usize),
+    events: std::sync::Arc<Vec<crate::lrc::LyricsEvent>>,
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
@@ -1065,14 +1072,15 @@ fn draw_cinema_stage(
             Pos2::new(art.center().x, timeline.bottom() + 22.0),
             Vec2::new(max_title_w, 32.0),
         );
-        let font = bold((art.width() * 0.056).clamp(18.0, 28.0));
+        let font = bold((art.width() * 0.056).clamp(18.0, 28.0).round());
         let title_col = Color32::from_white_alpha(244);
         let galley = ui.painter().layout_no_wrap(t.title.clone(), font.clone(), title_col);
         if galley.size().x <= title_rect.width() {
             ui.painter()
                 .galley(title_rect.center() - galley.size() * 0.5, galley, title_col);
         } else {
-            marquee_text(ui, title_rect, "cinema-title", &t.title, font, title_col);
+            let animate = app.is_playing() || ui.rect_contains_pointer(title_rect);
+            marquee_text_if(ui, title_rect, "cinema-title", &t.title, font, title_col, animate);
         }
         if ui
             .interact(title_rect, ui.scope_id().with("cinema-title-link"), egui::Sense::click())
@@ -1082,7 +1090,7 @@ fn draw_cinema_stage(
             app.actions.push(Action::Navigate(super::right_panel::track_route(t)));
         }
         let artist_parts = split_artists(&t.artist);
-        let artist_font_sz = (art.width() * 0.039).clamp(13.5, 19.5);
+        let artist_font_sz = (art.width() * 0.039).clamp(13.5, 19.5).round();
         let sep_w = text_width(ui, ", ", body(artist_font_sz));
         let raw_artist_w: f32 = artist_parts
             .iter()
@@ -2045,7 +2053,35 @@ fn render_lyrics_scroll_body(
         });
 
     let (eff_pos, pinned_seek_line) = follow.resolve_effective_pos(now, position, playing);
-    let timeline = lyrics.build_timeline(track_duration_ms);
+    let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+    let tl_key = (
+        track_id,
+        lyrics.synced,
+        track_duration_ms,
+        lyrics.lines.len(),
+        lyrics.lines.first().map(|l| (l.time_ms, l.text.len())),
+        lyrics.lines.last().map(|l| (l.time_ms, l.text.len())),
+        lyrics as *const Lyrics as usize,
+    );
+    let tl_cache_id = ui.scope_id().with((salt, "lyrics-timeline"));
+    let timeline = ui
+        .ctx()
+        .data(|d| d.get_temp::<CachedLyricsTimeline>(tl_cache_id))
+        .filter(|c| c.key == tl_key)
+        .map(|c| c.events)
+        .unwrap_or_else(|| {
+            let events = std::sync::Arc::new(lyrics.build_timeline(track_duration_ms));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    tl_cache_id,
+                    CachedLyricsTimeline {
+                        key: tl_key,
+                        events: events.clone(),
+                    },
+                );
+            });
+            events
+        });
     let active_interlude = if lyrics.synced && pinned_seek_line.is_none() {
         timeline.iter().enumerate().find_map(|(ev_i, ev)| match ev {
             crate::lrc::LyricsEvent::Interlude(inter)
@@ -2149,7 +2185,9 @@ fn render_lyrics_scroll_body(
                 let step = 1.0 - (-dt * 8.5).exp();
                 let next_y = (cur_y + diff * step).max(0.0);
                 applied_scroll_y = Some(next_y);
-                ui.ctx().request_repaint();
+                if !minimized {
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -2438,7 +2476,9 @@ fn render_lyrics_scroll_body(
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(browse_focus_id, (next_hovered_line, next_center_line));
                             });
-                            ui.ctx().request_repaint();
+                            if !minimized {
+                                ui.ctx().request_repaint();
+                            }
                         }
 
                         // Smoothly glide & morph the single shared translucent hover pill behind lyric lines.
@@ -2451,7 +2491,7 @@ fn render_lyrics_scroll_body(
                                 track: track_id,
                                 ..Default::default()
                             });
-                        if pill_state.step(hovered_content_rect, dt, motion_on) {
+                        if pill_state.step(hovered_content_rect, dt, motion_on) && !minimized {
                             ui.ctx().request_repaint();
                         }
                         if let Some(content_pill) = pill_state.rect {
@@ -2689,7 +2729,9 @@ fn render_lyrics_scroll_body(
                 .is_none_or(|t| (t - desired_y).abs() > 1.5)
             {
                 follow.anim_target_y = Some(desired_y);
-                ui.ctx().request_repaint();
+                if !minimized {
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -2699,7 +2741,7 @@ fn render_lyrics_scroll_body(
     } else {
         active_in_view
     };
-    if resumed_now {
+    if resumed_now && !minimized {
         ui.ctx().request_repaint();
     }
     if let Some(t) = follow.manual_scroll_at {
@@ -4427,11 +4469,11 @@ impl PopupDockMetrics {
         let bottom = (u * 3.5).clamp(8.0, 20.0);
         let gap = (u * 1.5).clamp(3.0, 8.0);
         let meta_h = (u * 10.0).clamp(30.0, 52.0);
-        let title_sz = (u * 4.2).clamp(12.5, 20.0);
-        let artist_sz = (u * 3.4).clamp(11.0, 15.0);
+        let title_sz = (u * 4.2).clamp(13.0, 20.0).round();
+        let artist_sz = (u * 3.4).clamp(11.0, 15.0).round();
         let bar_row = (u * 2.4).clamp(8.0, 12.0);
         let bar_h = (u * 1.25).clamp(3.5, 6.0);
-        let time_sz = (u * 2.85).clamp(9.5, 12.0);
+        let time_sz = (u * 2.85).clamp(10.0, 12.0).round();
         let show_times = h > 230.0;
         let timeline_h = if show_times {
             bar_row + 3.0 + time_sz * 1.3
@@ -4825,13 +4867,9 @@ fn render_popup_contents(app: &mut App, ui: &mut Ui, rect: Rect, native_vp: Opti
     };
     let lyrics_rect = Rect::from_min_size(rect.min, Vec2::new(w, lyrics_h));
     let is_loading = app.lyrics_loading();
-    let lyr_opt = if track_id.is_some() {
-        app.current_lyrics().cloned()
-    } else {
-        None
-    };
+    let has_lyrics = track_id.is_some() && app.current_lyrics().is_some();
     let cover_mode = app.data.settings.miniplayer_cover_mode
-        || (track_id.is_some() && !is_loading && lyr_opt.is_none());
+        || (track_id.is_some() && !is_loading && !has_lyrics);
 
     if cover_mode {
         // `.ContentBox.LyricsHidden` (`PopupDock.css:104-131`): square cover sitting on caption gutter, rising with `--PD_Drop`.
@@ -4886,10 +4924,10 @@ fn render_popup_contents(app: &mut App, ui: &mut Ui, rect: Rect, native_vp: Opti
             sc.active_handle_opacity = 0.50;
             sc.interact_handle_opacity = 0.68;
         }
-        if let Some(ref lyrics) = lyr_opt {
+        let seek_ms = if let Some(lyrics) = app.current_lyrics() {
             let credits = resolve_lyrics_credits(lyrics, &cur_artist);
             let track_dur_ms = track.as_ref().map(|t| t.duration_ms);
-            if let Some(ms) = render_lyrics_scroll_body(
+            render_lyrics_scroll_body(
                 &mut lyr_ui,
                 "spicy-popup-scroll",
                 lyrics,
@@ -4907,11 +4945,15 @@ fn render_popup_contents(app: &mut App, ui: &mut Ui, rect: Rect, native_vp: Opti
                 true,
                 -10.0,
                 credits,
-            ) {
-                app.actions.push(Action::SeekTo(ms));
+            )
+        } else {
+            if is_loading {
+                draw_lyrics_skeleton(&mut lyr_ui, w, lyrics_h, pop_inset, 21.0);
             }
-        } else if is_loading {
-            draw_lyrics_skeleton(&mut lyr_ui, w, lyrics_h, pop_inset, 21.0);
+            None
+        };
+        if let Some(ms) = seek_ms {
+            app.actions.push(Action::SeekTo(ms));
         }
     }
 
@@ -4954,13 +4996,15 @@ fn render_popup_contents(app: &mut App, ui: &mut Ui, rect: Rect, native_vp: Opti
             Pos2::new(rect.left() + m.gutter, meta_top + 1.0),
             Vec2::new(meta_w, m.title_sz * 1.28),
         );
-        marquee_text(
+        let title_anim = playing || card_ui.rect_contains_pointer(title_r);
+        marquee_text_if(
             &mut card_ui,
             title_r,
             "spicy-popup-title",
             &t.title,
             bold(m.title_sz),
             Color32::WHITE,
+            title_anim,
         );
         let t_resp = card_ui
             .interact(title_r, egui::Id::unique("spicy-popup-title-click"), egui::Sense::click())
@@ -5647,7 +5691,15 @@ fn render_compact_pip_bar(
             Pos2::new(text_left, rect.center().y - 18.0),
             Vec2::new(text_w, 19.0),
         );
-        marquee_text(ui, title_r, "pip-bar-title", &t.title, bold(14.5), Color32::WHITE);
+        marquee_text_if(
+            ui,
+            title_r,
+            "pip-bar-title",
+            &t.title,
+            bold(14.5),
+            Color32::WHITE,
+            playing || ui.rect_contains_pointer(title_r),
+        );
         text(
             ui.painter(),
             Pos2::new(text_left, rect.center().y + 10.0),
@@ -5841,7 +5893,7 @@ fn draw_ttml_manager_modal(app: &mut App, ui: &mut Ui, current: Option<&std::syn
                         let id = track.id;
                         let imported = app.lyrics_imported();
                         let session_only = app.lyrics_session_override;
-                        let exportable = app.export_lyrics_xml(track).is_some();
+                        let exportable = app.has_exportable_lyrics(track);
 
                         egui::Frame::new()
                             .fill(POPUP)
@@ -5994,8 +6046,7 @@ fn draw_ttml_manager_modal(app: &mut App, ui: &mut Ui, current: Option<&std::syn
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
-                                                app.actions.push(Action::RequestDeleteTtml(id));
-                                                invalidate_ttml_cache(ui.ctx());
+                                                app.actions.push(Action::ConfirmDeleteTtmlStep(id));
                                             }
                                             let cancel_btn = egui::Button::new(
                                                 RichText::new(app.t("Huỷ", "Cancel"))
@@ -6112,8 +6163,7 @@ fn draw_ttml_manager_modal(app: &mut App, ui: &mut Ui, current: Option<&std::syn
                                             .fill(Color32::from_rgb(208, 56, 56))
                                             .corner_radius(CornerRadius::same(12));
                                             if ui.add(confirm).clicked() {
-                                                app.actions.push(Action::RequestDeleteTtml(id));
-                                                invalidate_ttml_cache(ui.ctx());
+                                                app.actions.push(Action::ConfirmDeleteTtmlStep(id));
                                             }
                                             let cancel = egui::Button::new(
                                                 RichText::new(app.t("Huỷ", "Cancel"))
@@ -6156,9 +6206,9 @@ fn draw_ttml_manager_modal(app: &mut App, ui: &mut Ui, current: Option<&std::syn
 
 fn cached_saved_ttml_tracks(ctx: &egui::Context, app: &App) -> Vec<TrackId> {
     let id = egui::Id::NULL.with("ttml-saved-cache");
-    let now = ctx.input(|i| i.time);
+    let track_count = app.lib.tracks.len();
     if let Some(cache) = ctx.data(|d| d.get_temp::<SavedTtmlCache>(id)) {
-        if now - cache.refreshed_at < 0.75 {
+        if cache.gen == app.ttml_cache_gen && cache.track_count == track_count {
             return cache.tracks;
         }
     }
@@ -6173,18 +6223,13 @@ fn cached_saved_ttml_tracks(ctx: &egui::Context, app: &App) -> Vec<TrackId> {
         d.insert_temp(
             id,
             SavedTtmlCache {
-                refreshed_at: now,
+                gen: app.ttml_cache_gen,
+                track_count,
                 tracks: tracks.clone(),
             },
         );
     });
     tracks
-}
-
-fn invalidate_ttml_cache(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        d.remove::<SavedTtmlCache>(egui::Id::NULL.with("ttml-saved-cache"));
-    });
 }
 
 #[cfg(test)]
