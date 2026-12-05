@@ -57,8 +57,8 @@ out vec4 fragColor;
     vec3 lin = pow(max(raw_rgb, vec3(1e-5)), vec3(2.2));
     float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
     float sat = mix(2.08, 2.28, u_sidebar) * (u_saturation / 1.5);
-    vec3 graded = max(mix(vec3(luma), lin, sat), vec3(1e-5));
-    graded = pow(graded, vec3(1.08));
+    vec3 graded = mix(vec3(luma), lin, sat);
+    graded = pow(max(graded, vec3(1e-5)), vec3(1.08));
     graded = graded / (vec3(1.0) + max(graded - vec3(0.62), vec3(0.0)) * 0.62);
     vec3 srgb = pow(clamp(graded, 1e-5, 1.0), vec3(1.0 / 2.2));
 
