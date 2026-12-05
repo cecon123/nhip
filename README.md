@@ -53,8 +53,9 @@ A native desktop music player written in Rust (`egui`/`eframe`) with a zero-UI a
 │   └── ui/               # Top bar, sidebar, pages, YTM views, player bar, lyrics, overlays, GLSL shaders
 ├── assets/fonts/         # Embedded UI and lyrics fonts
 ├── scripts/              # Automated UX/UI visual regression runner
-├── tests/ui-baselines/   # Reference screenshots for desktop (1304×724) and compact (800×600)
-└── MECHANICS.md          # Measured UI tokens, keyboard bindings, and playback/DSP rules
+└── tests/
+    ├── repo_invariants.rs # Automated workspace, Cargo, popup, and GPU invariant tests
+    └── ui-baselines/      # Reference screenshots for desktop (1304×724) and compact (800×600)
 ```
 
 ## Getting started
@@ -94,7 +95,7 @@ Supported `--page` values include `home`, `search`, `browse`, `album`, `artist`,
 ## Testing
 
 ```bash
-# Run the full workspace test suite (145 tests across nhip-core and nhip)
+# Run the full workspace test suite (unit, integration, and repo invariant tests)
 cargo test --workspace --locked
 
 # Or with cargo-nextest (recommended, faster)

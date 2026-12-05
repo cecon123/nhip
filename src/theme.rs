@@ -1,4 +1,5 @@
-//! Colours and measurements read from the original's style sheets (see MECHANICS.md).
+//! Design tokens and layout metrics measured from Spotify Desktop `1.3.9.2055` live DOM
+//! (`Apps/xpui` CDP computed styles at `1304×724` and `800×600`, DPR 1.25).
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, Vec2};
 use std::sync::Arc;

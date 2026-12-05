@@ -169,6 +169,35 @@ fn check_cargo_config(config_toml: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_headless_egui_tests_clear_textures_delta(path: &Path, src: &str) -> Result<(), String> {
+    let mut in_cfg_test = false;
+    let mut run_ui_calls = 0usize;
+    let mut delta_clears = 0usize;
+    for line in src.lines() {
+        let code = strip_line_comment(line);
+        if code.contains("#[cfg(test)]") {
+            in_cfg_test = true;
+        }
+        if in_cfg_test {
+            if code.contains(".run_ui(") {
+                run_ui_calls += 1;
+            }
+            if code.contains("textures_delta.clear()") {
+                delta_clears += 1;
+            }
+        }
+    }
+    if run_ui_calls > delta_clears {
+        return Err(format!(
+            "{}: found {run_ui_calls} `.run_ui(...)` call(s) in `#[cfg(test)]` but only {delta_clears} \
+             `textures_delta.clear()` call(s). Always clear `output.textures_delta.clear()` in headless \
+             egui tests so epaint does not panic when dropping unconsumed texture deltas.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn check_no_real_engine_start_in_tests(path: &Path, src: &str) -> Result<(), String> {
     let mut in_cfg_test = false;
     for (idx, line) in src.lines().enumerate() {
@@ -292,6 +321,7 @@ fn workspace_preserves_single_http_stack_and_build_speed_hygiene() {
 fn downstream_tests_and_sources_avoid_hardware_audio_and_hardcoded_scratch_paths() {
     for (path, src) in rust_files_under("src") {
         check_no_real_engine_start_in_tests(&path, &src).unwrap();
+        check_headless_egui_tests_clear_textures_delta(&path, &src).unwrap();
     }
     for dir in ["src", "crates/nhip-core/src"] {
         for (path, src) in rust_files_under(dir) {
@@ -349,4 +379,10 @@ fn invariant_checkers_catch_real_historical_mistakes() {
     assert!(check_gpu_renderer_safety("thread_local! { static RETIRED: () = (); }", "").is_err());
     // LL-037: RGBA16F FBO in lyrics_gpu.rs must fail.
     assert!(check_gpu_renderer_safety("", "gl.tex_image_2d(..., glow::RGBA16F as i32, ...)").is_err());
+    // Ablation recurring failure: headless egui `.run_ui(...)` without `textures_delta.clear()` must fail.
+    assert!(check_headless_egui_tests_clear_textures_delta(
+        Path::new("src/ui/settings.rs"),
+        "#[cfg(test)]\nmod tests { fn t(ctx: &egui::Context) { let _ = ctx.run_ui(Default::default(), |_| {}); } }"
+    )
+    .is_err());
 }

@@ -1,4 +1,13 @@
-//! Numbers measured from the original program. MECHANICS.md lists where each came from.
+//! Playback, loudness, and EQ constants measured from Spotify Desktop Windows `1.3.9.2055`
+//! (`Spotify.dll` x86_64 PE sha256 `9991ade34f9986ba60dd1122386f4c6cbdd2a167c85a07ce3c30554b7c38153f`,
+//! `xpui-modules.js` module 95421, and `xpui-routes-desktop-settings.js`).
+//!
+//! Hand-over precedence (`Spotify.dll` `0x180d56f4c` `getAudioTransition`):
+//! 1. gapless on + same album + same disc + next track number -> `Transition::Gapless`
+//! 2. crossfade on + length 0 -> `Transition::Gapless`
+//! 3. crossfade on + `2 * length <= min(dur_a, dur_b)` -> `Transition::Crossfade`
+//! 4. gapless on (both local files) -> `Transition::Gapless`
+//! 5. otherwise -> `Transition::None` (~300 ms stop, estimated).
 
 pub const SEEK_STEP_MS: u64 = 5_000;
 pub const LEFT_DEFAULT: f32 = 303.0;
