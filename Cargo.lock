@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "nhip"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "eframe",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "nhip-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cpal",
  "dirs",

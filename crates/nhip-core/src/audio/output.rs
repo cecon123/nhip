@@ -204,8 +204,8 @@ impl Drop for TimerGuard {
 #[cfg(target_os = "macos")]
 mod macos_device_monitor {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
 
     type OSStatus = i32;
     type AudioObjectID = u32;
@@ -242,9 +242,8 @@ mod macos_device_monitor {
         ) -> OSStatus;
     }
 
-    static DEVICE_CHANGE_GEN: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DEVICE_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
 
     unsafe extern "C" fn on_default_device_changed(
         _object_id: AudioObjectID,
